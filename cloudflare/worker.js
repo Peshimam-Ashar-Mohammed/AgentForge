@@ -18,10 +18,14 @@ const SAFE_DOMAINS = [
 ];
 
 const MAX_FILE_BYTES = 100_000;
-const DEFAULT_FILE_BYTES = 24_000;
-const MAX_TREE_ENTRIES = 200;
-const MAX_HTTP_RESPONSE_CHARS = 16_000;
-const MAX_CONTEXT_CHARS = 28_000;
+const DEFAULT_FILE_BYTES = 20_000;
+const MAX_TREE_ENTRIES = 150;
+const MAX_HTTP_RESPONSE_CHARS = 12_000;
+const MAX_CONTEXT_CHARS = 14_000; // ~3,500 tokens — stays safely under Groq free TPM limits
+const MAX_PER_STEP_CONTEXT_CHARS = 3_800;
+const GITHUB_CACHE_TTL_SECONDS = 600; // 10 min free edge cache via caches.default
+const MAX_LLM_RETRIES = 2;
+const MAX_RETRY_WAIT_MS = 20_000;
 
 export const TOOLS = [
   {
@@ -215,18 +219,18 @@ function createSeedState() {
             name: 'Fetch Repository Metadata',
             type: 'TOOL_CALL',
             toolName: 'github_repo',
-            config: { repoUrl: '{{input.repo_url}}', includeReadme: true, includeLanguages: true },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', includeReadme: false, includeLanguages: true },
+            maxRetries: 0,
             requireApproval: false,
-            description: 'Retrieves metadata, stars, branch, and languages via the official GitHub REST API.',
+            description: 'Retrieves metadata, stars, branch, and languages (edge-cached 10 min to preserve quota).',
           },
           {
             id: 'fetch_tree',
             name: 'Fetch Repository File Tree',
             type: 'TOOL_CALL',
             toolName: 'github_tree',
-            config: { repoUrl: '{{input.repo_url}}', maxEntries: 100, includeBlobsOnly: true },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', branch: '{{steps.fetch_metadata.output.defaultBranch}}', maxEntries: 80, includeBlobsOnly: true },
+            maxRetries: 0,
             requireApproval: false,
             description: 'Lists actual repository files via GitHub Git Trees API.',
           },
@@ -235,18 +239,18 @@ function createSeedState() {
             name: 'Read Interpreter.java',
             type: 'TOOL_CALL',
             toolName: 'github_file',
-            config: { repoUrl: '{{input.repo_url}}', path: 'Interpreter.java', maxBytes: 30000 },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', path: 'Interpreter.java', maxBytes: 18000 },
+            maxRetries: 0,
             requireApproval: false,
-            description: 'Reads actual Interpreter.java source code.',
+            description: 'Reads actual Interpreter.java source code (uses raw CDN fallback if API is rate-limited).',
           },
           {
             id: 'read_main',
             name: 'Read Main.java',
             type: 'TOOL_CALL',
             toolName: 'github_file',
-            config: { repoUrl: '{{input.repo_url}}', path: 'Main.java', maxBytes: 15000 },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', path: 'Main.java', maxBytes: 10000 },
+            maxRetries: 0,
             requireApproval: false,
             description: 'Reads actual Main.java entrypoint source code.',
           },
@@ -255,8 +259,8 @@ function createSeedState() {
             name: 'Read Value.java',
             type: 'TOOL_CALL',
             toolName: 'github_file',
-            config: { repoUrl: '{{input.repo_url}}', path: 'Value.java', maxBytes: 15000 },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', path: 'Value.java', maxBytes: 10000 },
+            maxRetries: 0,
             requireApproval: false,
             description: 'Reads actual Value.java runtime value representation.',
           },
@@ -265,8 +269,8 @@ function createSeedState() {
             name: 'Read ReadMe.txt',
             type: 'TOOL_CALL',
             toolName: 'github_file',
-            config: { repoUrl: '{{input.repo_url}}', path: 'ReadMe.txt', maxBytes: 12000 },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', path: 'ReadMe.txt', maxBytes: 8000 },
+            maxRetries: 0,
             requireApproval: false,
             description: 'Reads repository documentation.',
           },
@@ -275,8 +279,8 @@ function createSeedState() {
             name: 'Read Sample Script (First.flz)',
             type: 'TOOL_CALL',
             toolName: 'github_file',
-            config: { repoUrl: '{{input.repo_url}}', path: 'First.flz', maxBytes: 8000 },
-            maxRetries: 1,
+            config: { repoUrl: '{{input.repo_url}}', path: 'First.flz', maxBytes: 6000 },
+            maxRetries: 0,
             requireApproval: false,
             description: 'Reads sample Filza source file.',
           },
@@ -522,7 +526,35 @@ function ghHeaders(env) {
   return h;
 }
 
+// In-memory + Cloudflare caches.default (FREE) cache for public GitHub responses
+const _ghMemCache = new Map();
+
+function isRateLimitError(msg) {
+  return /rate limit|HTTP 429|HTTP 403/i.test(String(msg || ''));
+}
+
 async function fetchGitHubJson(url, env, timeoutMs = 15000) {
+  const hasToken = Boolean(env?.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim());
+  const cacheKey = url;
+
+  // Check in-memory cache first (unauthenticated public calls only)
+  if (!hasToken) {
+    const cached = _ghMemCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+    try {
+      if (typeof caches !== 'undefined' && caches.default) {
+        const edgeHit = await caches.default.match(cacheKey);
+        if (edgeHit) {
+          const data = await edgeHit.json();
+          _ghMemCache.set(cacheKey, { data, expiresAt: Date.now() + GITHUB_CACHE_TTL_SECONDS * 1000 });
+          return data;
+        }
+      }
+    } catch { /* ignore cache API unavailability in Node tests */ }
+  }
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -531,7 +563,7 @@ async function fetchGitHubJson(url, env, timeoutMs = 15000) {
       const remaining = r.headers.get('x-ratelimit-remaining');
       if (remaining === '0' || r.status === 429) {
         const reset = r.headers.get('x-ratelimit-reset');
-        throw new Error(`GitHub API rate limit exceeded (reset=${reset || 'unknown'}). Configure GITHUB_TOKEN secret for higher limits.`);
+        throw new Error(`GitHub API rate limit exceeded (reset=${reset || 'unknown'}). Add a free read-only GitHub token in Settings for 5,000 req/hr.`);
       }
     }
     if (!r.ok) {
@@ -542,10 +574,69 @@ async function fetchGitHubJson(url, env, timeoutMs = 15000) {
       } catch { /* ignore */ }
       throw new Error(msg);
     }
-    return await r.json();
+    const data = await r.json();
+    if (!hasToken) {
+      _ghMemCache.set(cacheKey, { data, expiresAt: Date.now() + GITHUB_CACHE_TTL_SECONDS * 1000 });
+      try {
+        if (typeof caches !== 'undefined' && caches.default) {
+          await caches.default.put(cacheKey, new Response(JSON.stringify(data), {
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': `public, max-age=${GITHUB_CACHE_TTL_SECONDS}`,
+            },
+          }));
+        }
+      } catch { /* ignore cache write failures */ }
+    }
+    return data;
   } catch (e) {
     if (e.name === 'AbortError') throw new Error(`GitHub API request timed out after ${timeoutMs}ms`);
     throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchGitHubRawText(owner, repo, ref, relPath, timeoutMs = 15000) {
+  const encodedPath = relPath.split('/').map(encodeURIComponent).join('/');
+  const branch = ref && String(ref).trim() ? encodeURIComponent(String(ref).trim()) : 'HEAD';
+  const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${encodedPath}`;
+
+  const cached = _ghMemCache.get(rawUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { url: rawUrl, text: cached.data };
+  }
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      const edgeHit = await caches.default.match(rawUrl);
+      if (edgeHit) {
+        const text = await edgeHit.text();
+        _ghMemCache.set(rawUrl, { data: text, expiresAt: Date.now() + GITHUB_CACHE_TTL_SECONDS * 1000 });
+        return { url: rawUrl, text };
+      }
+    }
+  } catch { /* ignore */ }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(rawUrl, { headers: { 'User-Agent': 'AgentForge/0.2' }, signal: ctrl.signal });
+    if (!r.ok) {
+      throw new Error(`raw.githubusercontent.com HTTP ${r.status} for '${relPath}'`);
+    }
+    const text = await r.text();
+    _ghMemCache.set(rawUrl, { data: text, expiresAt: Date.now() + GITHUB_CACHE_TTL_SECONDS * 1000 });
+    try {
+      if (typeof caches !== 'undefined' && caches.default) {
+        await caches.default.put(rawUrl, new Response(text, {
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': `public, max-age=${GITHUB_CACHE_TTL_SECONDS}`,
+          },
+        }));
+      }
+    } catch { /* ignore */ }
+    return { url: rawUrl, text };
   } finally {
     clearTimeout(timer);
   }
@@ -647,7 +738,22 @@ function buildOpenAiTools(toolDefs) {
   });
 }
 
-export async function callOpenAiCompatible({ config, systemPrompt, messages, tools, maxTokens = 1600, modelOverride }) {
+function parseRetryWaitMs(resp, detailText) {
+  const header = resp.headers?.get?.('retry-after');
+  if (header) {
+    const secs = Number(header);
+    if (Number.isFinite(secs) && secs > 0) return Math.min(MAX_RETRY_WAIT_MS, Math.ceil(secs * 1000) + 250);
+  }
+  const match = String(detailText || '').match(/try again in\s+([\d.]+)\s*(ms|s)/i);
+  if (match) {
+    const val = Number(match[1]);
+    const ms = match[2].toLowerCase() === 'ms' ? val : val * 1000;
+    if (Number.isFinite(ms) && ms > 0) return Math.min(MAX_RETRY_WAIT_MS, Math.ceil(ms) + 250);
+  }
+  return 2500;
+}
+
+export async function callOpenAiCompatible({ config, systemPrompt, messages, tools, maxTokens = 1400, modelOverride }) {
   if (!config.hasApiKey) {
     throw new Error('OpenAI-compatible provider requires LLM_API_KEY secret.');
   }
@@ -659,81 +765,92 @@ export async function callOpenAiCompatible({ config, systemPrompt, messages, too
       ...messages,
     ],
     temperature: 0.2,
-    max_tokens: Math.max(128, Math.min(4096, maxTokens)),
+    max_tokens: Math.max(128, Math.min(3000, maxTokens)),
   };
   if (tools && tools.length > 0) {
     payload.tools = buildOpenAiTools(tools);
     payload.tool_choice = 'auto';
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), config.timeoutSeconds * 1000);
-  try {
-    const resp = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(payload),
-      signal: ctrl.signal,
-    });
-    if (!resp.ok) {
-      let detail = '';
-      try {
-        const errBody = await resp.json();
-        detail = errBody?.error?.message || '';
-      } catch { /* ignore */ }
-      if (resp.status === 401 || resp.status === 403) {
-        throw new Error(`LLM authentication failed (HTTP ${resp.status}). Verify LLM_API_KEY secret.${detail ? ' ' + detail : ''}`);
+  for (let attempt = 0; attempt <= MAX_LLM_RETRIES; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), config.timeoutSeconds * 1000);
+    try {
+      const resp = await fetch(`${config.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) {
+        let detail = '';
+        try {
+          const errBody = await resp.json();
+          detail = errBody?.error?.message || '';
+        } catch { /* ignore */ }
+        if (resp.status === 401 || resp.status === 403) {
+          throw new Error(`LLM authentication failed (HTTP ${resp.status}). Verify LLM_API_KEY.${detail ? ' ' + detail : ''}`);
+        }
+        if (resp.status === 429 && attempt < MAX_LLM_RETRIES) {
+          const waitMs = parseRetryWaitMs(resp, detail);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        if (resp.status === 429) {
+          throw new Error(`LLM rate limit exceeded (HTTP 429). Try Groq 'llama-3.1-8b-instant' for higher free TPM or wait a moment.${detail ? ' ' + detail : ''}`);
+        }
+        if (resp.status >= 500 && attempt < MAX_LLM_RETRIES) {
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(`LLM provider returned HTTP ${resp.status}.${detail ? ' ' + detail : ''}`);
       }
-      if (resp.status === 429) {
-        throw new Error(`LLM rate limit exceeded (HTTP 429).${detail ? ' ' + detail : ''}`);
+      const data = await resp.json();
+      const choice = data?.choices?.[0];
+      if (!choice?.message) {
+        throw new Error('LLM provider returned empty choices array.');
       }
-      throw new Error(`LLM provider returned HTTP ${resp.status}.${detail ? ' ' + detail : ''}`);
-    }
-    const data = await resp.json();
-    const choice = data?.choices?.[0];
-    if (!choice?.message) {
-      throw new Error('LLM provider returned empty choices array.');
-    }
-    const msg = choice.message;
-    const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    const parsedCalls = [];
-    for (const tc of rawToolCalls) {
-      const name = tc?.function?.name;
-      if (!name) continue;
-      let args = {};
-      try {
-        args = typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments || '{}') : (tc.function.arguments || {});
-      } catch {
-        args = {};
+      const msg = choice.message;
+      const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const parsedCalls = [];
+      for (const tc of rawToolCalls) {
+        const name = tc?.function?.name;
+        if (!name) continue;
+        let args = {};
+        try {
+          args = typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments || '{}') : (tc.function.arguments || {});
+        } catch {
+          args = {};
+        }
+        parsedCalls.push({ id: tc.id || uid(), name, arguments: args });
       }
-      parsedCalls.push({ id: tc.id || uid(), name, arguments: args });
-    }
 
-    const usage = data.usage || {};
-    const promptTokens = Number(usage.prompt_tokens || 0);
-    const completionTokens = Number(usage.completion_tokens || 0);
-    const totalTokens = Number(usage.total_tokens || promptTokens + completionTokens);
+      const usage = data.usage || {};
+      const promptTokens = Number(usage.prompt_tokens || 0);
+      const completionTokens = Number(usage.completion_tokens || 0);
+      const totalTokens = Number(usage.total_tokens || promptTokens + completionTokens);
 
-    return {
-      provider: 'openai-compatible',
-      model: data.model || model,
-      content: typeof msg.content === 'string' ? msg.content : '',
-      toolCalls: parsedCalls,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      finishReason: choice.finish_reason || 'stop',
-    };
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      throw new Error(`LLM request timed out after ${config.timeoutSeconds}s`);
+      return {
+        provider: 'openai-compatible',
+        model: data.model || model,
+        content: typeof msg.content === 'string' ? msg.content : '',
+        toolCalls: parsedCalls,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        finishReason: choice.finish_reason || 'stop',
+      };
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        throw new Error(`LLM request timed out after ${config.timeoutSeconds}s`);
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
     }
-    throw e;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -787,88 +904,162 @@ export async function execTool(name, args = {}, env = {}) {
       }
     } else if (name === 'github_repo') {
       const [owner, repo] = parseGitHub(args.repoUrl);
-      const d = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}`, env);
-      output = {
-        source: 'github_api',
-        fullName: d.full_name,
-        owner,
-        name: d.name,
-        htmlUrl: d.html_url,
-        description: d.description || 'No description provided.',
-        primaryLanguage: d.language || 'Unknown',
-        stars: d.stargazers_count || 0,
-        forks: d.forks_count || 0,
-        openIssues: d.open_issues_count || 0,
-        defaultBranch: d.default_branch || 'main',
-        topics: d.topics || [],
-        license: d.license?.spdx_id || d.license?.name || 'None',
-        sizeKb: d.size || 0,
-        updatedAt: d.updated_at || '',
-        pushedAt: d.pushed_at || '',
-      };
-      if (args.includeLanguages !== false) {
-        try {
-          output.languages = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/languages`, env);
-        } catch {
-          output.languages = {};
-        }
-      }
-      if (args.includeReadme !== false) {
-        try {
-          const rm = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/readme`, env);
-          if (rm?.content) {
-            output.readmeExcerpt = truncate(decodeBase64Utf8(rm.content), 4000);
+      try {
+        const d = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}`, env);
+        output = {
+          source: 'github_api',
+          fullName: d.full_name,
+          owner,
+          name: d.name,
+          htmlUrl: d.html_url,
+          description: d.description || 'No description provided.',
+          primaryLanguage: d.language || 'Unknown',
+          stars: d.stargazers_count || 0,
+          forks: d.forks_count || 0,
+          openIssues: d.open_issues_count || 0,
+          defaultBranch: d.default_branch || 'main',
+          topics: d.topics || [],
+          license: d.license?.spdx_id || d.license?.name || 'None',
+          sizeKb: d.size || 0,
+          updatedAt: d.updated_at || '',
+          pushedAt: d.pushed_at || '',
+        };
+        if (args.includeLanguages !== false) {
+          try {
+            output.languages = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/languages`, env);
+          } catch {
+            output.languages = {};
           }
-        } catch {
-          output.readmeExcerpt = '';
+        }
+        if (args.includeReadme !== false) {
+          try {
+            const rm = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/readme`, env);
+            if (rm?.content) {
+              output.readmeExcerpt = truncate(decodeBase64Utf8(rm.content), 3000);
+            }
+          } catch {
+            output.readmeExcerpt = '';
+          }
+        }
+      } catch (err) {
+        // Honest partial metadata fallback on REST API rate limit only (allows raw CDN file reads to proceed!)
+        if (isRateLimitError(err.message) && args.allowRateLimitContinue !== false) {
+          output = {
+            source: 'github_rate_limited_stub',
+            rateLimited: true,
+            note: err.message,
+            fullName: `${owner}/${repo}`,
+            owner,
+            name: repo,
+            htmlUrl: `https://github.com/${owner}/${repo}`,
+            defaultBranch: 'main',
+            description: 'REST API metadata unavailable due to rate limit; source files will still be fetched directly via raw.githubusercontent.com.',
+          };
+        } else {
+          throw err;
         }
       }
     } else if (name === 'github_tree') {
       const [owner, repo] = parseGitHub(args.repoUrl);
       let branch = args.branch ? String(args.branch).trim() : '';
-      if (!branch) {
-        const meta = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}`, env);
-        branch = meta.default_branch || 'main';
+      try {
+        if (!branch) {
+          const meta = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}`, env);
+          branch = meta.default_branch || 'main';
+        }
+        const treeResp = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, env);
+        const blobsOnly = args.includeBlobsOnly !== false;
+        const maxEntries = Math.max(1, Math.min(MAX_TREE_ENTRIES, Number(args.maxEntries || 100)));
+        const filtered = (treeResp.tree || []).filter((item) => !blobsOnly || item.type === 'blob');
+        const truncated = filtered.length > maxEntries || Boolean(treeResp.truncated);
+        output = {
+          source: 'github_api',
+          fullName: `${owner}/${repo}`,
+          branch,
+          totalEntries: filtered.length,
+          truncated,
+          files: filtered.slice(0, maxEntries).map((item) => ({ path: item.path, type: item.type, size: item.size || 0 })),
+        };
+      } catch (err) {
+        if (isRateLimitError(err.message) && args.allowRateLimitContinue !== false) {
+          output = {
+            source: 'github_rate_limited_stub',
+            rateLimited: true,
+            note: err.message,
+            fullName: `${owner}/${repo}`,
+            branch: branch || 'main',
+            totalEntries: 0,
+            truncated: true,
+            files: [],
+          };
+        } else {
+          throw err;
+        }
       }
-      const treeResp = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, env);
-      const blobsOnly = args.includeBlobsOnly !== false;
-      const maxEntries = Math.max(1, Math.min(MAX_TREE_ENTRIES, Number(args.maxEntries || 100)));
-      const filtered = (treeResp.tree || []).filter((item) => !blobsOnly || item.type === 'blob');
-      const truncated = filtered.length > maxEntries || Boolean(treeResp.truncated);
-      output = {
-        source: 'github_api',
-        fullName: `${owner}/${repo}`,
-        branch,
-        totalEntries: filtered.length,
-        truncated,
-        files: filtered.slice(0, maxEntries).map((item) => ({ path: item.path, type: item.type, size: item.size || 0 })),
-      };
     } else if (name === 'github_file') {
       const [owner, repo] = parseGitHub(args.repoUrl);
       const relPath = String(args.path || '').trim().replace(/^\/+/, '');
       if (!relPath) throw new Error("Missing required argument 'path'");
       if (relPath.includes('..')) throw new Error('Invalid file path (path traversal rejected)');
+      const maxBytes = Math.max(500, Math.min(MAX_FILE_BYTES, Number(args.maxBytes || DEFAULT_FILE_BYTES)));
+      const hasToken = Boolean(env?.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim());
+
+      // When no GITHUB_TOKEN is configured, use raw.githubusercontent.com CDN first (zero 60/hr API limit!)
+      if (!hasToken) {
+        try {
+          const raw = await fetchGitHubRawText(owner, repo, args.ref, relPath);
+          const truncated = raw.text.length > maxBytes;
+          output = {
+            source: 'github_raw_cdn',
+            fullName: `${owner}/${repo}`,
+            path: relPath,
+            size: raw.text.length,
+            truncated,
+            content: truncated ? `${raw.text.slice(0, maxBytes)}\n...[truncated]` : raw.text,
+          };
+          return { toolName: name, success: true, output, error: null, durationMs: Date.now() - t0 };
+        } catch {
+          // Fall through to REST Contents API (handles private repos or edge cases)
+        }
+      }
+
       const encodedPath = relPath.split('/').map(encodeURIComponent).join('/');
       const qs = args.ref ? `?ref=${encodeURIComponent(String(args.ref).trim())}` : '';
-      const data = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}${qs}`, env);
-      if (Array.isArray(data)) {
-        throw new Error(`Path '${relPath}' is a directory. Use github_tree to list files.`);
+      try {
+        const data = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}${qs}`, env);
+        if (Array.isArray(data)) {
+          throw new Error(`Path '${relPath}' is a directory. Use github_tree to list files.`);
+        }
+        if (data.encoding !== 'base64' || !data.content) {
+          throw new Error(`File '${relPath}' could not be decoded as UTF-8 text (size=${data.size || 0}).`);
+        }
+        const decoded = decodeBase64Utf8(data.content);
+        const truncated = decoded.length > maxBytes;
+        output = {
+          source: 'github_api',
+          fullName: `${owner}/${repo}`,
+          path: data.path,
+          sha: data.sha,
+          size: data.size,
+          truncated,
+          content: truncated ? `${decoded.slice(0, maxBytes)}\n...[truncated]` : decoded,
+        };
+      } catch (err) {
+        if (isRateLimitError(err.message)) {
+          const raw = await fetchGitHubRawText(owner, repo, args.ref, relPath);
+          const truncated = raw.text.length > maxBytes;
+          output = {
+            source: 'github_raw_cdn',
+            fullName: `${owner}/${repo}`,
+            path: relPath,
+            size: raw.text.length,
+            truncated,
+            content: truncated ? `${raw.text.slice(0, maxBytes)}\n...[truncated]` : raw.text,
+          };
+        } else {
+          throw err;
+        }
       }
-      if (data.encoding !== 'base64' || !data.content) {
-        throw new Error(`File '${relPath}' could not be decoded as UTF-8 text (size=${data.size || 0}).`);
-      }
-      const maxBytes = Math.max(500, Math.min(MAX_FILE_BYTES, Number(args.maxBytes || DEFAULT_FILE_BYTES)));
-      const decoded = decodeBase64Utf8(data.content);
-      const truncated = decoded.length > maxBytes;
-      output = {
-        source: 'github_api',
-        fullName: `${owner}/${repo}`,
-        path: data.path,
-        sha: data.sha,
-        size: data.size,
-        truncated,
-        content: truncated ? `${decoded.slice(0, maxBytes)}\n...[truncated]` : decoded,
-      };
     } else if (name === 'github_commits') {
       const [owner, repo] = parseGitHub(args.repoUrl);
       const perPage = Math.max(1, Math.min(30, Number(args.perPage || 10)));
@@ -923,8 +1114,16 @@ export async function execTool(name, args = {}, env = {}) {
 function buildStepContextSummary(stepOutputs) {
   const sections = [];
   for (const [stepId, out] of Object.entries(stepOutputs || {})) {
-    const serialized = JSON.stringify(out);
-    sections.push(`--- Step '${stepId}' output ---\n${truncate(serialized, 5500)}`);
+    // Avoid double-sending giant nested JSON reports or verbose agent traces
+    const compact = out && typeof out === 'object' ? { ...out } : out;
+    if (compact && typeof compact === 'object') {
+      delete compact.trace;
+      if (compact.rateLimited) {
+        compact.skippedDueToRateLimit = true;
+      }
+    }
+    const serialized = JSON.stringify(compact);
+    sections.push(`--- Step '${stepId}' output ---\n${truncate(serialized, MAX_PER_STEP_CONTEXT_CHARS)}`);
   }
   return truncate(sections.join('\n\n'), MAX_CONTEXT_CHARS);
 }
@@ -986,7 +1185,7 @@ async function runAgentLoop({ exec, stepDef, agent, taskPrompt, input, stepOutpu
       throw new Error(`TOKEN_BUDGET_EXCEEDED: Agent reached token budget (${totalTokens}/${tokenBudget}).`);
     }
 
-    const remainingTokens = Math.max(128, Math.min(2048, tokenBudget - totalTokens));
+    const remainingTokens = Math.max(128, Math.min(1400, tokenBudget - totalTokens));
     const resp = await callOpenAiCompatible({
       config,
       systemPrompt: agent.systemPrompt || 'Use permitted tools to gather evidence and return a concise, factual engineering analysis.',
@@ -1278,7 +1477,7 @@ export async function continueLoop(state, exec, wf, startIdx, env = {}) {
                   content: [resolvedPrompt, contextSummary ? `\n\nPREVIOUS STEP OUTPUTS:\n${contextSummary}` : ''].join(''),
                 },
               ],
-              maxTokens: 2000,
+              maxTokens: 1200,
             });
             stepTokens = resp.totalTokens;
             exec.llmProvider = resp.provider;
@@ -1355,7 +1554,7 @@ export async function continueLoop(state, exec, wf, startIdx, env = {}) {
                   content: `${resolvedPrompt}\n\nRETRIEVED EVIDENCE:\n${contextSummary}`,
                 },
               ],
-              maxTokens: 2500,
+              maxTokens: 1600,
             });
             stepTokens = resp.totalTokens;
             exec.llmProvider = resp.provider;

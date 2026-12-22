@@ -177,9 +177,55 @@ describe('AgentForge Cloudflare Worker — Real AI & Tool Execution', () => {
     const traversal = await execTool('github_file', { repoUrl: 'o/r', path: '../secret.txt' });
     assert.equal(traversal.success, false);
 
-    const limited = await execTool('github_repo', { repoUrl: 'rate/limit' });
+    const limited = await execTool('github_repo', { repoUrl: 'rate/limit', allowRateLimitContinue: false });
     assert.equal(limited.success, false);
     assert.match(limited.error, /rate limit/i);
+
+    // Default github_repo degrades honestly on 429 so downstream raw CDN file reads can proceed
+    const softLimited = await execTool('github_repo', { repoUrl: 'rate/limit' });
+    assert.equal(softLimited.success, true);
+    assert.equal(softLimited.output.rateLimited, true);
+    assert.equal(softLimited.output.source, 'github_rate_limited_stub');
+  });
+
+  it('auto-retries LLM 429 responses using Retry-After and reads github_file from raw CDN without API quota', async () => {
+    let llmAttempts = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://raw.githubusercontent.com/')) {
+        return new Response('public class Main {}', { status: 200 });
+      }
+      if (u.includes('/chat/completions')) {
+        llmAttempts++;
+        if (llmAttempts === 1) {
+          return jsonResponse({ error: { message: 'Rate limit reached. Please try again in 50ms' } }, 429);
+        }
+        return jsonResponse({
+          model: 'llama-3.1-8b-instant',
+          choices: [{ message: { content: 'Retry succeeded.' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const rawFile = await execTool('github_file', { repoUrl: 'acme/demo', path: 'Main.java' });
+    assert.equal(rawFile.success, true);
+    assert.equal(rawFile.output.source, 'github_raw_cdn');
+    assert.equal(rawFile.output.content, 'public class Main {}');
+
+    const state = makeState();
+    const wf = {
+      id: 'wf-429-retry',
+      name: 'Retry 429',
+      steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Ping', maxRetries: 0 }],
+    };
+    const exec = await runWorkflow(state, wf, {}, 'test', {
+      LLM_API_KEY: 'sk-ok',
+      LLM_MODEL: 'llama-3.1-8b-instant',
+    });
+    assert.equal(exec.status, 'COMPLETED');
+    assert.equal(llmAttempts, 2);
   });
 
   it('10. executes bounded tool-assisted AGENT_TASK loop with native OpenAI tool_calls', async () => {

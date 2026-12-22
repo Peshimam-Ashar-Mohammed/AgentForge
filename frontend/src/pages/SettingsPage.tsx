@@ -222,6 +222,10 @@ export const SettingsPage: React.FC<{
           <div className="text-xs text-emerald-600 dark:text-emerald-400">{savedMsg}</div>
         )}
 
+        <div className="rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-600 dark:text-zinc-400">
+          <strong className="text-zinc-800 dark:text-zinc-200">Rate-Limit Protection Enabled:</strong> Public GitHub files read directly via <code className="font-mono">raw.githubusercontent.com</code> (zero 60/hr API limit), REST metadata is edge-cached for 10 min, LLM context is compactly budgeted (~3.5K tokens/step), and HTTP <code className="font-mono">429</code> responses auto-retry with <code className="font-mono">Retry-After</code> backoff. For 5,000 req/hr GitHub metadata &amp; tree access, optionally paste a free read-only token above.
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
           <button type="button" onClick={handleClear} className="btn-secondary text-xs">
             <Trash2 className="h-3.5 w-3.5" /> Clear Saved Keys

@@ -10,10 +10,28 @@ const STORAGE_KEY = 'agentforge_byok';
 
 export const LLM_PRESETS = [
   {
+    id: 'groq-fast',
+    label: 'Groq High-TPM (8B Instant)',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'llama-3.1-8b-instant',
+  },
+  {
     id: 'groq',
-    label: 'Groq (Free tier)',
+    label: 'Groq Quality (70B)',
     baseUrl: 'https://api.groq.com/openai/v1',
     model: 'llama-3.3-70b-versatile',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini Flash (Free tier)',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.0-flash',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter Free',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'meta-llama/llama-3.3-70b-instruct:free',
   },
   {
     id: 'openai',
@@ -21,25 +39,13 @@ export const LLM_PRESETS = [
     baseUrl: 'https://api.openai.com/v1',
     model: 'gpt-4o-mini',
   },
-  {
-    id: 'openrouter',
-    label: 'OpenRouter',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    model: 'meta-llama/llama-3.3-70b-instruct:free',
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini (OpenAI-compat)',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.0-flash',
-  },
 ];
 
 export const DEFAULT_BYOK: ByokConfig = {
   provider: 'auto',
   baseUrl: 'https://api.groq.com/openai/v1',
   apiKey: '',
-  model: 'llama-3.3-70b-versatile',
+  model: 'llama-3.1-8b-instant',
   githubToken: '',
 };
 
