@@ -1,0 +1,99 @@
+# AgentForge
+
+Production-minded AI workflow orchestration platform built with **Java 21, Spring Boot 3.4, PostgreSQL, Flyway, React, TypeScript, and Vite**.
+
+AgentForge lets engineers construct sequential AI workflows, configure bounded autonomous agents, invoke schema-validated tools, pause runs for human approval, and inspect complete execution timelines — with zero external API keys required to launch locally.
+
+## Architecture
+
+```
+React + TypeScript + Vite (UI)
+          │  REST + JWT (/api/v1)
+          ▼
+Spring Boot 3.4 Backend (Java 21)
+ ├── Security Layer (JWT auth, RBAC, BCrypt, AuditLog, SSRF guard)
+ ├── WorkflowExecutionEngine (sequential steps, retries, template interpolation, pause/resume)
+ ├── AgentExecutor (bounded loop: maxSteps, timeout, maxRetries, tokenBudget, loop detection)
+ ├── ToolRegistry (calculator, datetime, http_get, github_repo, text_json, workflow_log)
+ └── LlmProviderRouter (MockLlmProvider | OpenAiCompatibleLlmProvider)
+          │  Spring Data JPA + Flyway
+          ▼
+PostgreSQL 16 (production / Docker Compose) | H2 PG-mode (`local` / `test` profiles)
+```
+
+## Quick Start
+
+### Option A: Docker Compose (PostgreSQL + Backend + Frontend)
+```bash
+cp .env.example .env
+docker compose up --build
+```
+- UI: `http://localhost:3000`
+- Backend API: `http://localhost:8080/api/v1`
+
+### Option B: Zero-Dependency Local Run (No Docker / PostgreSQL needed)
+**Terminal 1 — Backend (`local` profile uses H2 in PostgreSQL mode with the same Flyway migrations):**
+```bash
+cd backend
+mvn spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+**Terminal 2 — Frontend:**
+```bash
+cd frontend
+npm install
+npm run dev
+```
+- UI: `http://localhost:5173`
+
+### Default Local Credentials
+- Email: `admin@agentforge.local`
+- Password: `AgentForge!2026`
+- Override via `AGENTFORGE_ADMIN_EMAIL` and `AGENTFORGE_ADMIN_PASSWORD`.
+
+## LLM Configuration
+
+By default (`AGENTFORGE_LLM_PROVIDER=auto`), AgentForge uses its deterministic **`mock` provider** whenever `AGENTFORGE_LLM_API_KEY` is unset. To connect any OpenAI-compatible API:
+
+```bash
+export AGENTFORGE_LLM_BASE_URL=https://api.openai.com/v1
+export AGENTFORGE_LLM_API_KEY=your-api-key
+export AGENTFORGE_LLM_MODEL=gpt-4o-mini
+```
+
+API keys are never returned by backend endpoints or written to logs.
+
+## Seeded Demonstration Workflows
+
+1. **Research my GitHub repository and generate a project report**
+   - Fetches metadata via the official GitHub REST API (`github_repo` tool, optional `GITHUB_TOKEN`, deterministic fallback when offline)
+   - Records UTC provenance (`datetime` tool)
+   - Runs a bounded `Repository Analyst` agent review loop
+   - Synthesizes an executive summary via the configured LLM provider
+   - Validates and persists a structured JSON report
+   - Emits a structured completion log (`workflow_log`)
+2. **Production Change Gate (Human Approval)**
+   - Calculates deployment budget via safe recursive-descent `calculator` tool
+   - Pauses at `AWAITING_APPROVAL` until an operator approves or rejects in the UI
+
+## Security Controls
+
+- **No arbitrary code/shell execution**: `calculator` uses a pure recursive-descent math parser (no `ScriptEngine`/`eval`).
+- **SSRF protection**: `http_get` enforces `AGENTFORGE_ALLOWED_HTTP_DOMAINS`, rejects redirects, localhost, private/link-local/metadata IP ranges, and credentialed URLs.
+- **Bounded agent loops**: enforces `maxSteps`, `maxDurationSeconds`, `maxRetries`, `tokenBudget`, loop detection, tool allowlists, and cancellation.
+- **Audit trail**: logins, CRUD operations, workflow runs, approvals, and cancellations are persisted in `audit_log`.
+
+## Running Tests
+
+```bash
+# Backend unit + Spring Boot integration tests (14 tests)
+cd backend && mvn -B test
+
+# Frontend component tests & production build
+cd frontend && npm test && npm run build
+```
+
+## Key Trade-offs
+- **Sequential workflow engine first**: keeps execution state, pause/resume approval gates, and retries predictable and thoroughly inspectable before adding conditional branching.
+- **JSON step definitions in PostgreSQL**: simplifies schema evolution and visual builder saves while keeping strong execution step/tool-call relational tables for auditing and querying.
+- **Synchronous default run option**: UI runs return finished/paused execution state immediately for snappy local demos while the engine also supports `async: true` via its bounded thread pool.

@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agentforge-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agentforge}
+      POSTGRES_USER: ${POSTGRES_USER:-agentforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentforge}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentforge} -d ${POSTGRES_DB:-agentforge}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+    container_name: agentforge-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-agentforge}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-agentforge}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-agentforge}
+      AGENTFORGE_JWT_SECRET: ${AGENTFORGE_JWT_SECRET:-dev-only-change-me-agentforge-jwt-secret-key-2026-secure}
+      AGENTFORGE_CORS_ORIGINS: ${AGENTFORGE_CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
+      AGENTFORGE_LLM_PROVIDER: ${AGENTFORGE_LLM_PROVIDER:-auto}
+      AGENTFORGE_LLM_BASE_URL: ${AGENTFORGE_LLM_BASE_URL:-https://api.openai.com/v1}
+      AGENTFORGE_LLM_API_KEY: ${AGENTFORGE_LLM_API_KEY:-}
+      AGENTFORGE_LLM_MODEL: ${AGENTFORGE_LLM_MODEL:-gpt-4o-mini}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      AGENTFORGE_ALLOWED_HTTP_DOMAINS: ${AGENTFORGE_ALLOWED_HTTP_DOMAINS:-api.github.com,raw.githubusercontent.com,httpbin.org,jsonplaceholder.typicode.com}
+      AGENTFORGE_ADMIN_EMAIL: ${AGENTFORGE_ADMIN_EMAIL:-admin@agentforge.local}
+      AGENTFORGE_ADMIN_PASSWORD: ${AGENTFORGE_ADMIN_PASSWORD:-AgentForge!2026}
+    ports:
+      - "8080:8080"
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: agentforge-frontend
+    depends_on:
+      - backend
+    ports:
+      - "3000:80"
+
+volumes:
+  pgdata:
