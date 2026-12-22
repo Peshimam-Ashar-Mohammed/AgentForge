@@ -79,14 +79,13 @@ const TOOLS = [
   },
 ];
 
-// Per-isolate demo state initialized lazily inside fetch() (Workers disallow RNG/Date I/O in global scope)
-let state = null;
-
+// Per-isolate demo state, lazily initialized inside fetch handler (Workers forbid random/time in global scope)
+let _state = null;
 function getState() {
-  if (!state) {
-    state = createSeedState();
+  if (!_state) {
+    _state = createSeedState();
   }
-  return state;
+  return _state;
 }
 
 function uid() {
@@ -432,6 +431,7 @@ async function execTool(name, args = {}) {
 }
 
 async function runWorkflow(wf, input, actor) {
+  const state = getState();
   const execId = uid();
   const startedAt = nowIso();
   const tStart = Date.now();
@@ -482,6 +482,7 @@ async function runWorkflow(wf, input, actor) {
 }
 
 async function continueLoop(exec, wf, startIdx) {
+  const state = getState();
   const execSteps = state.steps[exec.id];
   const toolCalls = state.toolCalls[exec.id];
   const input = JSON.parse(exec.inputJson || '{}');
@@ -619,7 +620,6 @@ async function continueLoop(exec, wf, startIdx) {
 
 export default {
   async fetch(request, env) {
-    const state = getState();
     const url = new URL(request.url);
 
     // Optional transparent proxy to the real Java 21 Spring Boot backend
@@ -634,6 +634,7 @@ export default {
 
     const path = url.pathname.slice('/api/v1'.length);
     const method = request.method;
+    const state = getState();
 
     try {
       // Auth
