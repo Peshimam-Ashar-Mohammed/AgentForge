@@ -99,6 +99,12 @@ public class DataSeeder implements CommandLineRunner {
                     "{\"message\":\"Seeded default agents and demonstration workflows.\"}"
             ));
         }
+
+        boolean hasBranchDemo = workflowRepository.findAll().stream()
+                .anyMatch(w -> w.getName().contains("Conditional Triage"));
+        if (!hasBranchDemo) {
+            seedConditionalBranchingWorkflow();
+        }
     }
 
     private void seedGitHubDemoWorkflow(String analystAgentId) throws Exception {
@@ -249,6 +255,85 @@ public class DataSeeder implements CommandLineRunner {
         wf.setTriggerConfigJson("{}");
         wf.setStepsJson(objectMapper.writeValueAsString(steps));
         wf.setDefaultInputJson("{\"serviceName\":\"billing-worker\",\"instances\":4,\"hourlyRate\":0.19}");
+        wf.setStatus(Enums.WorkflowStatus.ACTIVE);
+        wf.setDemo(false);
+        wf.setCreatedBy("system");
+        workflowRepository.save(wf);
+    }
+
+    private void seedConditionalBranchingWorkflow() throws Exception {
+        List<WorkflowStepDef> steps = List.of(
+                new WorkflowStepDef(
+                        "check_priority",
+                        "Evaluate Adoption Threshold",
+                        Enums.StepType.CONDITION,
+                        null,
+                        null,
+                        null,
+                        Map.of(),
+                        0,
+                        false,
+                        "Branches to high-priority triage when stars >= 1000, otherwise standard queue.",
+                        "{{input.stars}} >= 1000",
+                        "high_priority_log",
+                        "standard_log"
+                ),
+                new WorkflowStepDef(
+                        "high_priority_log",
+                        "Log High-Priority Repository",
+                        Enums.StepType.TOOL_CALL,
+                        "workflow_log",
+                        null,
+                        null,
+                        Map.of(
+                                "level", "INFO",
+                                "tag", "triage-high",
+                                "message", "High-priority repo {{input.repo}} ({{input.stars}} stars) routed to architecture review."
+                        ),
+                        0,
+                        false,
+                        "Runs when condition evaluates true."
+                ),
+                new WorkflowStepDef(
+                        "finish_branch",
+                        "End High-Priority Branch",
+                        Enums.StepType.CONDITION,
+                        null,
+                        null,
+                        null,
+                        Map.of(),
+                        0,
+                        false,
+                        "Terminates execution after high-priority branch completes.",
+                        "true",
+                        "END",
+                        "END"
+                ),
+                new WorkflowStepDef(
+                        "standard_log",
+                        "Log Standard Queue",
+                        Enums.StepType.TOOL_CALL,
+                        "workflow_log",
+                        null,
+                        null,
+                        Map.of(
+                                "level", "INFO",
+                                "tag", "triage-standard",
+                                "message", "Repository {{input.repo}} ({{input.stars}} stars) queued for standard evaluation."
+                        ),
+                        0,
+                        false,
+                        "Runs when condition evaluates false."
+                )
+        );
+
+        Workflow wf = new Workflow();
+        wf.setName("Conditional Triage Router (Branching)");
+        wf.setDescription("Demonstrates safe conditional branching (no eval): routes repositories to high-priority or standard triage based on star threshold.");
+        wf.setTriggerType(Enums.TriggerType.MANUAL);
+        wf.setTriggerConfigJson("{}");
+        wf.setStepsJson(objectMapper.writeValueAsString(steps));
+        wf.setDefaultInputJson("{\"repo\":\"spring-projects/spring-boot\",\"stars\":12480}");
         wf.setStatus(Enums.WorkflowStatus.ACTIVE);
         wf.setDemo(false);
         wf.setCreatedBy("system");

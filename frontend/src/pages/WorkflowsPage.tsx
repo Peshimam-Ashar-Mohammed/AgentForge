@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Copy, Edit3, GitBranch, Play, Plus, Search, Trash2 } from 'lucide-react';
+import { Copy, Edit3, GitBranch, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import type { AgentDto, ToolDefinition, WorkflowDto } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
@@ -13,11 +13,43 @@ export const WorkflowsPage: React.FC<{
   onUpdate: (id: string, payload: Partial<WorkflowDto>) => Promise<WorkflowDto>;
   onDuplicate: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
-  onRun: (id: string, input: Record<string, unknown>) => Promise<void>;
+  onRun: (id: string, input: Record<string, unknown>, async?: boolean) => Promise<void>;
 }> = ({ workflows, tools, agents, onCreate, onUpdate, onDuplicate, onDelete, onRun }) => {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<WorkflowDto | 'new' | null>(null);
+  const [runModalWf, setRunModalWf] = useState<WorkflowDto | null>(null);
+  const [runInputText, setRunInputText] = useState('{}');
+  const [runAsync, setRunAsync] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
+
+  const openRunModal = (wf: WorkflowDto) => {
+    setRunModalWf(wf);
+    setRunInputText(JSON.stringify(wf.defaultInput || {}, null, 2));
+    setRunAsync(false);
+    setRunError(null);
+  };
+
+  const confirmRun = async () => {
+    if (!runModalWf) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(runInputText || '{}');
+    } catch {
+      setRunError('Input payload must be valid JSON.');
+      return;
+    }
+    setRunningId(runModalWf.id);
+    setRunError(null);
+    try {
+      await onRun(runModalWf.id, parsed, runAsync);
+      setRunModalWf(null);
+    } catch (e) {
+      setRunError(e instanceof Error ? e.message : 'Execution failed to start');
+    } finally {
+      setRunningId(null);
+    }
+  };
 
   if (editing) {
     return (
@@ -115,14 +147,7 @@ export const WorkflowsPage: React.FC<{
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-1">
                         <button
-                          onClick={async () => {
-                            setRunningId(wf.id);
-                            try {
-                              await onRun(wf.id, wf.defaultInput || {});
-                            } finally {
-                              setRunningId(null);
-                            }
-                          }}
+                          onClick={() => openRunModal(wf)}
                           disabled={runningId === wf.id}
                           className="btn-primary px-2 py-1 text-xs"
                           title="Run workflow"
@@ -149,6 +174,51 @@ export const WorkflowsPage: React.FC<{
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {runModalWf && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="panel w-full max-w-lg p-5 space-y-4">
+            <div className="flex items-start justify-between border-b border-zinc-200 dark:border-zinc-800 pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Execute Workflow</h3>
+                <p className="text-xs text-zinc-500 mt-0.5">{runModalWf.name}</p>
+              </div>
+              <button onClick={() => setRunModalWf(null)} className="p-1 text-zinc-500 hover:text-zinc-800">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label className="label">Runtime Input (JSON)</label>
+              <textarea
+                className="input-field font-mono text-xs min-h-[140px]"
+                value={runInputText}
+                onChange={(e) => setRunInputText(e.target.value)}
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={runAsync}
+                onChange={(e) => setRunAsync(e.target.checked)}
+                className="rounded border-zinc-400 text-blue-600 focus:ring-blue-500"
+              />
+              Run asynchronously in background thread pool (live-polled in Executions)
+            </label>
+            {runError && (
+              <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                {runError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+              <button onClick={() => setRunModalWf(null)} className="btn-secondary">Cancel</button>
+              <button onClick={confirmRun} disabled={runningId === runModalWf.id} className="btn-primary">
+                <Play className="h-3.5 w-3.5" />
+                {runningId === runModalWf.id ? 'Starting...' : 'Start Execution'}
+              </button>
+            </div>
           </div>
         </div>
       )}

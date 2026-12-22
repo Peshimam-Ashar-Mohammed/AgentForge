@@ -5,7 +5,10 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
+  Download,
   FileText,
+  RotateCcw,
   StopCircle,
   XCircle,
 } from 'lucide-react';
@@ -25,6 +28,7 @@ export const ExecutionsPage: React.FC<{
   const [expandedStep, setExpandedStep] = useState<string | null>(null);
   const [decisionNote, setDecisionNote] = useState('');
   const [acting, setActing] = useState(false);
+  const [copiedReport, setCopiedReport] = useState(false);
 
   const loadDetail = async (id: string) => {
     try {
@@ -44,6 +48,74 @@ export const ExecutionsPage: React.FC<{
       setDetail(null);
     }
   }, [selectedExecutionId, executions.length]);
+
+  // Live poll while an execution is actively running/pending
+  useEffect(() => {
+    const hasActive = executions.some((e) => e.status === 'RUNNING' || e.status === 'PENDING');
+    if (!hasActive) return;
+    const timer = setInterval(async () => {
+      await onRefresh();
+      if (selectedExecutionId) await loadDetail(selectedExecutionId);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [executions, selectedExecutionId, onRefresh]);
+
+  const handleRerun = async (id: string) => {
+    setActing(true);
+    try {
+      const fresh = await api.rerunExecution(id);
+      await onRefresh();
+      onSelectExecution(fresh.id);
+      await loadDetail(fresh.id);
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const copyReportJson = async (report: Record<string, unknown>) => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 1800);
+    } catch {
+      // clipboard unavailable in restricted environments
+    }
+  };
+
+  const downloadReportMarkdown = (report: Record<string, unknown>) => {
+    const lines: string[] = [
+      `# ${String(report.title || 'Project Report')}`,
+      '',
+      `**Provider:** ${String(report.provider || '-')} | **Source:** ${String(report.dataSource || '-')} | **Generated:** ${String(report.generatedAt || '')}`,
+      '',
+      '## Executive Summary',
+      String(report.executiveSummary || ''),
+      '',
+    ];
+    if (report.metrics && typeof report.metrics === 'object') {
+      lines.push('## Metrics');
+      for (const [k, v] of Object.entries(report.metrics as Record<string, unknown>)) {
+        lines.push(`- **${k}:** ${String(v)}`);
+      }
+      lines.push('');
+    }
+    if (Array.isArray(report.techStack) && report.techStack.length > 0) {
+      lines.push('## Tech Stack', (report.techStack as unknown[]).map(String).join(', '), '');
+    }
+    if (Array.isArray(report.keyFindings) && report.keyFindings.length > 0) {
+      lines.push('## Key Findings', ...(report.keyFindings as unknown[]).map((f) => `- ${String(f)}`), '');
+    }
+    if (Array.isArray(report.recommendations) && report.recommendations.length > 0) {
+      lines.push('## Recommendations', ...(report.recommendations as unknown[]).map((r) => `- ${String(r)}`), '');
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agentforge-report-${detail?.execution.id.slice(0, 8) || 'export'}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleDecision = async (approvalId: string, approved: boolean) => {
     setActing(true);
@@ -151,15 +223,26 @@ export const ExecutionsPage: React.FC<{
                         <span>By: {detail.execution.triggeredBy}</span>
                       </div>
                     </div>
-                    {(detail.execution.status === 'RUNNING' || detail.execution.status === 'AWAITING_APPROVAL' || detail.execution.status === 'PENDING') && (
-                      <button
-                        disabled={acting}
-                        onClick={() => handleCancel(detail.execution.id)}
-                        className="btn-danger text-xs px-2.5 py-1"
-                      >
-                        <StopCircle className="h-3.5 w-3.5" /> Cancel
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {(detail.execution.status === 'COMPLETED' || detail.execution.status === 'FAILED' || detail.execution.status === 'CANCELLED') && (
+                        <button
+                          disabled={acting}
+                          onClick={() => handleRerun(detail.execution.id)}
+                          className="btn-secondary text-xs px-2.5 py-1"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" /> Re-run
+                        </button>
+                      )}
+                      {(detail.execution.status === 'RUNNING' || detail.execution.status === 'AWAITING_APPROVAL' || detail.execution.status === 'PENDING') && (
+                        <button
+                          disabled={acting}
+                          onClick={() => handleCancel(detail.execution.id)}
+                          className="btn-danger text-xs px-2.5 py-1"
+                        >
+                          <StopCircle className="h-3.5 w-3.5" /> Cancel
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {detail.execution.errorMessage && (
                     <div className="mt-3 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono">
@@ -177,6 +260,16 @@ export const ExecutionsPage: React.FC<{
                       </h4>
                       <p className="text-xs text-amber-900 dark:text-amber-100 mt-1">{a.actionSummary}</p>
                     </div>
+                    {a.payloadJson && (
+                      <div>
+                        <div className="text-[10px] uppercase tracking-wider text-amber-700/80 dark:text-amber-300/80 mb-1">
+                          Action Payload Preview
+                        </div>
+                        <pre className="code-block max-h-36 bg-white/70 dark:bg-zinc-950/80 border-amber-500/30">
+                          {pretty(a.payloadJson)}
+                        </pre>
+                      </div>
+                    )}
                     <input
                       className="input-field text-xs"
                       placeholder="Optional operator review note..."
@@ -205,13 +298,27 @@ export const ExecutionsPage: React.FC<{
                 {/* Structured Report Card */}
                 {detail.report && (
                   <div className="panel p-5 space-y-4">
-                    <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2.5">
                       <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
                         <FileText className="h-3.5 w-3.5" /> Structured Project Report
                       </h4>
-                      <span className="font-mono text-[11px] text-zinc-500">
-                        provider: {String(detail.report.provider || '-')} &middot; source: {String(detail.report.dataSource || '-')}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-[11px] text-zinc-500 hidden sm:inline">
+                          {String(detail.report.provider || '-')} &middot; {String(detail.report.dataSource || '-')}
+                        </span>
+                        <button
+                          onClick={() => copyReportJson(detail.report!)}
+                          className="btn-secondary px-2 py-1 text-[11px]"
+                        >
+                          <Copy className="h-3 w-3" /> {copiedReport ? 'Copied' : 'JSON'}
+                        </button>
+                        <button
+                          onClick={() => downloadReportMarkdown(detail.report!)}
+                          className="btn-secondary px-2 py-1 text-[11px]"
+                        >
+                          <Download className="h-3 w-3" /> Markdown
+                        </button>
+                      </div>
                     </div>
                     <div>
                       <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">

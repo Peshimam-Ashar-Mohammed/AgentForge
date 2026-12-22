@@ -1,9 +1,11 @@
 package com.agentforge.web;
 
 import com.agentforge.domain.*;
+import com.agentforge.engine.WorkflowExecutionEngine;
 import com.agentforge.repository.*;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
@@ -13,24 +15,30 @@ import java.util.*;
 @RequestMapping("/api/v1/executions")
 public class ExecutionController {
 
+    private final WorkflowRepository workflowRepository;
     private final WorkflowExecutionRepository executionRepository;
     private final ExecutionStepRepository stepRepository;
     private final ToolCallRecordRepository toolCallRepository;
     private final ApprovalRequestRepository approvalRepository;
     private final AuditLogRepository auditLogRepository;
+    private final WorkflowExecutionEngine executionEngine;
     private final ObjectMapper objectMapper;
 
-    public ExecutionController(WorkflowExecutionRepository executionRepository,
+    public ExecutionController(WorkflowRepository workflowRepository,
+                               WorkflowExecutionRepository executionRepository,
                                ExecutionStepRepository stepRepository,
                                ToolCallRecordRepository toolCallRepository,
                                ApprovalRequestRepository approvalRepository,
                                AuditLogRepository auditLogRepository,
+                               WorkflowExecutionEngine executionEngine,
                                ObjectMapper objectMapper) {
+        this.workflowRepository = workflowRepository;
         this.executionRepository = executionRepository;
         this.stepRepository = stepRepository;
         this.toolCallRepository = toolCallRepository;
         this.approvalRepository = approvalRepository;
         this.auditLogRepository = auditLogRepository;
+        this.executionEngine = executionEngine;
         this.objectMapper = objectMapper;
     }
 
@@ -66,6 +74,7 @@ public class ExecutionController {
     }
 
     @PostMapping("/{id}/cancel")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public WorkflowExecution cancel(@PathVariable String id, Authentication auth) {
         String actor = auth == null ? "system" : auth.getName();
         WorkflowExecution exec = executionRepository.findById(id)
@@ -85,6 +94,27 @@ public class ExecutionController {
         exec = executionRepository.save(exec);
         auditLogRepository.save(new AuditLog(actor, "EXECUTION_CANCEL_REQUESTED", "WORKFLOW_EXECUTION", id, "{}"));
         return exec;
+    }
+
+    @PostMapping("/{id}/rerun")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
+    public WorkflowExecution rerun(@PathVariable String id, Authentication auth) {
+        String actor = auth == null ? "system" : auth.getName();
+        WorkflowExecution prev = executionRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Execution not found: " + id));
+        Workflow wf = workflowRepository.findById(prev.getWorkflowId())
+                .orElseThrow(() -> new IllegalArgumentException("Original workflow no longer exists"));
+        Map<String, Object> input = parseMap(prev.getInputJson());
+        return executionEngine.startExecution(wf, input, actor, false);
+    }
+
+    private Map<String, Object> parseMap(String json) {
+        if (json == null || json.isBlank()) return Map.of();
+        try {
+            return objectMapper.readValue(json, new TypeReference<>() {});
+        } catch (Exception e) {
+            return Map.of();
+        }
     }
 
     private Object parseJson(String json) {

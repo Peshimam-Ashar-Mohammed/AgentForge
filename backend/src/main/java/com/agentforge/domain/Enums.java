@@ -24,7 +24,7 @@ public final class Enums {
     }
 
     public enum StepType {
-        TOOL_CALL, AGENT_TASK, LLM_PROMPT, HUMAN_APPROVAL, REPORT_GENERATOR
+        TOOL_CALL, AGENT_TASK, LLM_PROMPT, HUMAN_APPROVAL, REPORT_GENERATOR, CONDITION
     }
 
     public enum ApprovalStatus {

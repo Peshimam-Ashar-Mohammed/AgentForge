@@ -292,6 +292,29 @@ public class WorkflowExecutionEngine {
             }
             exec.setTotalTokens(totalTokens);
             executionRepository.save(exec);
+
+            // Handle conditional branching jump
+            if (def.type() == Enums.StepType.CONDITION) {
+                boolean matched = Boolean.TRUE.equals(stepOutput.get("matched"));
+                String targetId = matched ? def.nextStepOnTrue() : def.nextStepOnFalse();
+                if (targetId != null && !targetId.isBlank()) {
+                    if ("END".equalsIgnoreCase(targetId.trim())) {
+                        markRemainingCancelled(stepEntities, i + 1);
+                        break;
+                    }
+                    int targetIdx = findStepIndex(steps, targetId.trim());
+                    if (targetIdx > i) {
+                        for (int skip = i + 1; skip < targetIdx; skip++) {
+                            ExecutionStep skipped = stepEntities.get(skip);
+                            if (skipped.getStatus() == Enums.StepStatus.PENDING) {
+                                skipped.setStatus(Enums.StepStatus.SKIPPED);
+                                stepRepository.save(skipped);
+                            }
+                        }
+                        i = targetIdx - 1; // loop increments by 1
+                    }
+                }
+            }
         }
 
         exec.setStatus(Enums.ExecutionStatus.COMPLETED);
@@ -418,7 +441,76 @@ public class WorkflowExecutionEngine {
                 yield new StepExecOutcome(out, resp.totalTokens());
             }
             case HUMAN_APPROVAL -> new StepExecOutcome(Map.of("approved", true), 0);
+            case CONDITION -> {
+                String expr = def.condition() != null && !def.condition().isBlank()
+                        ? def.condition()
+                        : String.valueOf(resolvedConfig.getOrDefault("expression", ""));
+                boolean matched = evaluateCondition(expr, inputMap, stepOutputs);
+                String target = matched ? def.nextStepOnTrue() : def.nextStepOnFalse();
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("expression", expr);
+                out.put("matched", matched);
+                out.put("branch", matched ? "true" : "false");
+                out.put("nextStep", (target == null || target.isBlank()) ? "next_sequential" : target);
+                yield new StepExecOutcome(out, 0);
+            }
         };
+    }
+
+    private boolean evaluateCondition(String rawExpr,
+                                      Map<String, Object> inputMap,
+                                      Map<String, Map<String, Object>> stepOutputs) {
+        if (rawExpr == null || rawExpr.isBlank()) return false;
+        String resolved = interpolateString(rawExpr.trim(), inputMap, stepOutputs).trim();
+        for (String op : List.of(">=", "<=", "==", "!=", ">", "<")) {
+            int idx = resolved.indexOf(op);
+            if (idx > 0) {
+                String left = stripQuotes(resolved.substring(0, idx).trim());
+                String right = stripQuotes(resolved.substring(idx + op.length()).trim());
+                return compareValues(left, right, op);
+            }
+        }
+        return Boolean.parseBoolean(resolved);
+    }
+
+    private boolean compareValues(String left, String right, String op) {
+        try {
+            double l = Double.parseDouble(left);
+            double r = Double.parseDouble(right);
+            return switch (op) {
+                case ">" -> l > r;
+                case "<" -> l < r;
+                case ">=" -> l >= r;
+                case "<=" -> l <= r;
+                case "==" -> Double.compare(l, r) == 0;
+                case "!=" -> Double.compare(l, r) != 0;
+                default -> false;
+            };
+        } catch (NumberFormatException ignored) {
+            return switch (op) {
+                case "==" -> left.equalsIgnoreCase(right);
+                case "!=" -> !left.equalsIgnoreCase(right);
+                case ">" -> left.compareToIgnoreCase(right) > 0;
+                case "<" -> left.compareToIgnoreCase(right) < 0;
+                case ">=" -> left.compareToIgnoreCase(right) >= 0;
+                case "<=" -> left.compareToIgnoreCase(right) <= 0;
+                default -> false;
+            };
+        }
+    }
+
+    private String stripQuotes(String s) {
+        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
+    }
+
+    private int findStepIndex(List<WorkflowStepDef> steps, String stepId) {
+        for (int i = 0; i < steps.size(); i++) {
+            if (stepId.equals(steps.get(i).id())) return i;
+        }
+        return -1;
     }
 
     private Map<String, Object> validateOrWrapReport(String rawContent, Map<String, Object> ctx, String providerName) {

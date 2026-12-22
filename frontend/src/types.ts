@@ -1,6 +1,6 @@
 export type NavSection = 'overview' | 'workflows' | 'agents' | 'tools' | 'executions' | 'settings';
 
-export type StepType = 'TOOL_CALL' | 'AGENT_TASK' | 'LLM_PROMPT' | 'HUMAN_APPROVAL' | 'REPORT_GENERATOR';
+export type StepType = 'TOOL_CALL' | 'AGENT_TASK' | 'LLM_PROMPT' | 'HUMAN_APPROVAL' | 'REPORT_GENERATOR' | 'CONDITION';
 
 export interface AuthUser {
   id: string;
@@ -20,6 +20,9 @@ export interface WorkflowStepDef {
   maxRetries: number;
   requireApproval: boolean;
   description?: string | null;
+  condition?: string | null;
+  nextStepOnTrue?: string | null;
+  nextStepOnFalse?: string | null;
 }
 
 export interface WorkflowDto {

@@ -103,6 +103,8 @@ export const api = {
   getExecution: (id: string) => request<ExecutionDetail>(`/executions/${id}`),
   cancelExecution: (id: string) =>
     request<WorkflowExecution>(`/executions/${id}/cancel`, { method: 'POST' }),
+  rerunExecution: (id: string) =>
+    request<WorkflowExecution>(`/executions/${id}/rerun`, { method: 'POST' }),
 
   listApprovals: (status?: string) =>
     request<ApprovalRequest[]>(status ? `/approvals?status=${encodeURIComponent(status)}` : '/approvals'),

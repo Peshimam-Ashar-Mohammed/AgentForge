@@ -70,15 +70,24 @@ API keys are never returned by backend endpoints or written to logs.
    - Records UTC provenance (`datetime` tool)
    - Runs a bounded `Repository Analyst` agent review loop
    - Synthesizes an executive summary via the configured LLM provider
-   - Validates and persists a structured JSON report
+   - Validates and persists a structured JSON report (with **JSON copy** & **Markdown download** export)
    - Emits a structured completion log (`workflow_log`)
 2. **Production Change Gate (Human Approval)**
    - Calculates deployment budget via safe recursive-descent `calculator` tool
-   - Pauses at `AWAITING_APPROVAL` until an operator approves or rejects in the UI
+   - Pauses at `AWAITING_APPROVAL` with an **Action Payload Preview** until an operator approves or rejects in the UI
+3. **Conditional Triage Router (Branching)**
+   - Evaluates a safe comparator condition (`{{input.stars}} >= 1000`, zero `eval`) and routes to either the high-priority or standard branch, marking skipped steps explicitly
+
+## Screenshots
+
+| Executions Timeline & Tool Audit | Settings, Security Controls & Audit Trail |
+| --- | --- |
+| ![Executions](docs/screenshots/executions-approval.png) | ![Settings](docs/screenshots/settings-audit.png) |
 
 ## Security Controls
 
-- **No arbitrary code/shell execution**: `calculator` uses a pure recursive-descent math parser (no `ScriptEngine`/`eval`).
+- **RBAC enforcement**: `@PreAuthorize` restricts workflow/agent mutations, executions, re-runs, cancellations, approval decisions, and audit log reads to `ADMIN`/`OPERATOR`; `VIEWER` accounts are read-only.
+- **No arbitrary code/shell execution**: `calculator` uses a pure recursive-descent math parser (no `ScriptEngine`/`eval`), and `CONDITION` uses a safe comparison evaluator.
 - **SSRF protection**: `http_get` enforces `AGENTFORGE_ALLOWED_HTTP_DOMAINS`, rejects redirects, localhost, private/link-local/metadata IP ranges, and credentialed URLs.
 - **Bounded agent loops**: enforces `maxSteps`, `maxDurationSeconds`, `maxRetries`, `tokenBudget`, loop detection, tool allowlists, and cancellation.
 - **Audit trail**: logins, CRUD operations, workflow runs, approvals, and cancellations are persisted in `audit_log`.
@@ -86,14 +95,14 @@ API keys are never returned by backend endpoints or written to logs.
 ## Running Tests
 
 ```bash
-# Backend unit + Spring Boot integration tests (14 tests)
+# Backend unit + Spring Boot integration tests (17 tests)
 cd backend && mvn -B test
 
-# Frontend component tests & production build
+# Frontend component tests & production build (4 tests)
 cd frontend && npm test && npm run build
 ```
 
 ## Key Trade-offs
-- **Sequential workflow engine first**: keeps execution state, pause/resume approval gates, and retries predictable and thoroughly inspectable before adding conditional branching.
+- **Explicit `CONDITION` branching nodes**: adds safe `On True` / `On False` routing without introducing unrestricted scripting or complex DAG cycles.
 - **JSON step definitions in PostgreSQL**: simplifies schema evolution and visual builder saves while keeping strong execution step/tool-call relational tables for auditing and querying.
 - **Synchronous default run option**: UI runs return finished/paused execution state immediately for snappy local demos while the engine also supports `async: true` via its bounded thread pool.

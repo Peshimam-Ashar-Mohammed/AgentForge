@@ -129,12 +129,12 @@ export default function App() {
     if (executionId) setSelectedExecutionId(executionId);
   };
 
-  const handleRunWorkflow = async (id: string, input: Record<string, unknown>) => {
-    const exec = await api.runWorkflow(id, input, false);
+  const handleRunWorkflow = async (id: string, input: Record<string, unknown>, async = false) => {
+    const exec = await api.runWorkflow(id, input, async);
     await refreshAll();
     setSelectedExecutionId(exec.id);
     setActiveTab('executions');
-    showToast(`Execution finished with status: ${exec.status}`);
+    showToast(async ? 'Execution started in background' : `Execution finished with status: ${exec.status}`);
   };
 
   const handleRunDemo = async () => {

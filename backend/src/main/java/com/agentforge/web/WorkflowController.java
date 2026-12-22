@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
@@ -60,6 +61,7 @@ public class WorkflowController {
     }
 
     @PostMapping
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> create(@Valid @RequestBody WorkflowPayload payload, Authentication auth) {
         String actor = auth == null ? "system" : auth.getName();
         Workflow wf = new Workflow();
@@ -73,6 +75,7 @@ public class WorkflowController {
     }
 
     @PutMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> update(@PathVariable String id,
                                       @Valid @RequestBody WorkflowPayload payload,
                                       Authentication auth) {
@@ -89,6 +92,7 @@ public class WorkflowController {
     }
 
     @PostMapping("/{id}/duplicate")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> duplicate(@PathVariable String id, Authentication auth) {
         String actor = auth == null ? "system" : auth.getName();
         Workflow src = workflowRepository.findById(id)
@@ -111,6 +115,7 @@ public class WorkflowController {
     }
 
     @DeleteMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> delete(@PathVariable String id, Authentication auth) {
         String actor = auth == null ? "system" : auth.getName();
         Workflow wf = workflowRepository.findById(id)
@@ -122,6 +127,7 @@ public class WorkflowController {
     }
 
     @PostMapping("/{id}/run")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public WorkflowExecution run(@PathVariable String id,
                                  @RequestBody(required = false) RunWorkflowRequest req,
                                  Authentication auth) {

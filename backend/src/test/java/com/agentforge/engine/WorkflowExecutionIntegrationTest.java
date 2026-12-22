@@ -29,6 +29,8 @@ class WorkflowExecutionIntegrationTest {
     @Autowired private ExecutionStepRepository stepRepository;
     @Autowired private ToolCallRecordRepository toolCallRepository;
     @Autowired private ApprovalRequestRepository approvalRepository;
+    @Autowired private UserRepository userRepository;
+    @Autowired private org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
     @Autowired private WorkflowExecutionEngine engine;
     @Autowired private MockMvc mockMvc;
     @Autowired private ObjectMapper objectMapper;
@@ -124,5 +126,117 @@ class WorkflowExecutionIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.llm.activeProvider").value("mock"))
                 .andExpect(jsonPath("$.security.ssrfProtection").value(true));
+    }
+
+    @Test
+    void conditionalBranchingRoutesTrueAndFalsePaths() {
+        Workflow branchWf = workflowRepository.findAll().stream()
+                .filter(w -> w.getName().contains("Conditional Triage"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Conditional branching demo workflow should be seeded"));
+
+        WorkflowExecution highExec = engine.startExecution(
+                branchWf, Map.of("repo", "spring-projects/spring-boot", "stars", 12480), "test@agentforge.local", false);
+        assertEquals(Enums.ExecutionStatus.COMPLETED, highExec.getStatus());
+        List<ExecutionStep> highSteps = stepRepository.findByExecutionIdOrderByStepOrderAsc(highExec.getId());
+        assertEquals(Enums.StepStatus.COMPLETED, highSteps.get(1).getStatus()); // high_priority_log
+        assertEquals(Enums.StepStatus.SKIPPED, highSteps.get(3).getStatus());   // standard_log skipped
+
+        WorkflowExecution lowExec = engine.startExecution(
+                branchWf, Map.of("repo", "acme/small-lib", "stars", 25), "test@agentforge.local", false);
+        assertEquals(Enums.ExecutionStatus.COMPLETED, lowExec.getStatus());
+        List<ExecutionStep> lowSteps = stepRepository.findByExecutionIdOrderByStepOrderAsc(lowExec.getId());
+        assertEquals(Enums.StepStatus.SKIPPED, lowSteps.get(1).getStatus());   // high_priority_log skipped
+        assertEquals(Enums.StepStatus.COMPLETED, lowSteps.get(3).getStatus()); // standard_log executed
+    }
+
+    @Test
+    void viewerRoleIsForbiddenFromMutatingResources() throws Exception {
+        if (!userRepository.existsByEmailIgnoreCase("viewer@agentforge.local")) {
+            User viewer = new User();
+            viewer.setEmail("viewer@agentforge.local");
+            viewer.setDisplayName("Read Only Viewer");
+            viewer.setPasswordHash(passwordEncoder.encode("ViewerPass!2026"));
+            viewer.setRole(Enums.UserRole.VIEWER);
+            viewer.setActive(true);
+            userRepository.save(viewer);
+        }
+
+        String loginRes = mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"viewer@agentforge.local\",\"password\":\"ViewerPass!2026\"}"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String viewerToken = objectMapper.readTree(loginRes).path("token").asText();
+
+        mockMvc.perform(get("/api/v1/workflows").header("Authorization", "Bearer " + viewerToken))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/workflows")
+                        .header("Authorization", "Bearer " + viewerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Blocked\",\"steps\":[]}"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/v1/settings/audit-logs")
+                        .header("Authorization", "Bearer " + viewerToken))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void workflowCrudDuplicateAndRerunWorkEndToEnd() throws Exception {
+        String loginRes = mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"admin@agentforge.local\",\"password\":\"AgentForge!2026\"}"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String token = objectMapper.readTree(loginRes).path("token").asText();
+
+        String created = mockMvc.perform(post("/api/v1/workflows")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "name": "CRUD Smoke Workflow",
+                                  "description": "Tests create, duplicate, run, rerun",
+                                  "triggerType": "MANUAL",
+                                  "status": "ACTIVE",
+                                  "defaultInput": {"msg": "hello"},
+                                  "steps": [
+                                    {
+                                      "id": "log_1",
+                                      "name": "Log Message",
+                                      "type": "TOOL_CALL",
+                                      "toolName": "workflow_log",
+                                      "config": {"message": "{{input.msg}}", "level": "INFO", "tag": "crud"},
+                                      "maxRetries": 0,
+                                      "requireApproval": false
+                                    }
+                                  ]
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("CRUD Smoke Workflow"))
+                .andReturn().getResponse().getContentAsString();
+        String wfId = objectMapper.readTree(created).path("id").asText();
+
+        mockMvc.perform(post("/api/v1/workflows/" + wfId + "/duplicate")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("CRUD Smoke Workflow (Copy)"));
+
+        String execRes = mockMvc.perform(post("/api/v1/workflows/" + wfId + "/run")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"input\":{\"msg\":\"run-1\"},\"async\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"))
+                .andReturn().getResponse().getContentAsString();
+        String execId = objectMapper.readTree(execRes).path("id").asText();
+
+        mockMvc.perform(post("/api/v1/executions/" + execId + "/rerun")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
     }
 }

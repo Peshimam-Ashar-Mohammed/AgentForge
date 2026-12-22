@@ -5,6 +5,7 @@ import {
   Bot,
   ChevronRight,
   FileText,
+  GitFork,
   Play,
   Plus,
   Save,
@@ -20,6 +21,7 @@ const STEP_TYPE_META: Record<StepType, { label: string; icon: React.FC<{ classNa
   TOOL_CALL: { label: 'Tool Call', icon: Wrench, color: 'text-blue-600 dark:text-blue-400 border-blue-500/30 bg-blue-500/10' },
   AGENT_TASK: { label: 'Agent Task', icon: Bot, color: 'text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/10' },
   LLM_PROMPT: { label: 'LLM Prompt', icon: Sparkles, color: 'text-sky-600 dark:text-sky-400 border-sky-500/30 bg-sky-500/10' },
+  CONDITION: { label: 'Condition Branch', icon: GitFork, color: 'text-cyan-600 dark:text-cyan-400 border-cyan-500/30 bg-cyan-500/10' },
   HUMAN_APPROVAL: { label: 'Approval Gate', icon: ShieldAlert, color: 'text-amber-600 dark:text-amber-400 border-amber-500/30 bg-amber-500/10' },
   REPORT_GENERATOR: { label: 'Report Generator', icon: FileText, color: 'text-zinc-700 dark:text-zinc-300 border-zinc-400/40 bg-zinc-500/10' },
 };
@@ -84,10 +86,13 @@ export const WorkflowBuilder: React.FC<{
       prompt: type === 'LLM_PROMPT' || type === 'AGENT_TASK' || type === 'REPORT_GENERATOR'
         ? 'Analyze the input and summarize key findings.'
         : null,
-      config: type === 'TOOL_CALL' ? {} : {},
-      maxRetries: type === 'HUMAN_APPROVAL' ? 0 : 1,
+      config: {},
+      maxRetries: type === 'HUMAN_APPROVAL' || type === 'CONDITION' ? 0 : 1,
       requireApproval: type === 'HUMAN_APPROVAL',
       description: '',
+      condition: type === 'CONDITION' ? '{{input.stars}} >= 1000' : null,
+      nextStepOnTrue: type === 'CONDITION' ? '' : null,
+      nextStepOnFalse: type === 'CONDITION' ? '' : null,
     };
     const next = [...steps, newStep];
     setSteps(next);
@@ -321,9 +326,12 @@ export const WorkflowBuilder: React.FC<{
                                 {step.name}
                               </span>
                             </div>
-                            <div className="flex items-center gap-2 mt-0.5 text-[11px] font-mono text-zinc-500">
+                            <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] font-mono text-zinc-500">
                               <span>{step.id}</span>
                               {step.toolName && <span className="text-blue-600 dark:text-blue-400">{step.toolName}</span>}
+                              {step.type === 'CONDITION' && step.condition && (
+                                <span className="text-cyan-600 dark:text-cyan-400 truncate max-w-[200px]">{step.condition}</span>
+                              )}
                               {step.requireApproval && <span className="text-amber-600 dark:text-amber-400">approval</span>}
                             </div>
                           </div>
@@ -421,6 +429,53 @@ export const WorkflowBuilder: React.FC<{
                   onChange={(e) => updateSelected({ description: e.target.value })}
                 />
               </div>
+
+              {selected.type === 'CONDITION' && (
+                <div className="space-y-3 pt-1">
+                  <div>
+                    <label className="label">Condition Expression (safe comparator, no eval)</label>
+                    <input
+                      className="input-field font-mono text-xs"
+                      value={selected.condition || ''}
+                      onChange={(e) => updateSelected({ condition: e.target.value })}
+                      placeholder="{{input.stars}} >= 1000"
+                    />
+                    <p className="text-[11px] text-zinc-500 mt-1">
+                      Supports <code className="font-mono">== != &gt; &lt; &gt;= &lt;=</code> and booleans.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="label">On True → Step</label>
+                      <select
+                        className="input-field font-mono text-xs"
+                        value={selected.nextStepOnTrue || ''}
+                        onChange={(e) => updateSelected({ nextStepOnTrue: e.target.value })}
+                      >
+                        <option value="">Next sequential</option>
+                        <option value="END">END</option>
+                        {steps.filter((_, i) => i > selectedIdx).map((s) => (
+                          <option key={s.id} value={s.id}>{s.id}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="label">On False → Step</label>
+                      <select
+                        className="input-field font-mono text-xs"
+                        value={selected.nextStepOnFalse || ''}
+                        onChange={(e) => updateSelected({ nextStepOnFalse: e.target.value })}
+                      >
+                        <option value="">Next sequential</option>
+                        <option value="END">END</option>
+                        {steps.filter((_, i) => i > selectedIdx).map((s) => (
+                          <option key={s.id} value={s.id}>{s.id}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {selected.type === 'TOOL_CALL' && (
                 <div>

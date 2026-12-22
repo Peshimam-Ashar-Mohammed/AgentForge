@@ -5,6 +5,7 @@ import com.agentforge.domain.Enums;
 import com.agentforge.domain.WorkflowExecution;
 import com.agentforge.engine.WorkflowExecutionEngine;
 import com.agentforge.repository.ApprovalRequestRepository;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
@@ -36,6 +37,7 @@ public class ApprovalController {
     }
 
     @PostMapping("/{id}/decide")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> decide(@PathVariable String id,
                                       @RequestBody DecisionRequest req,
                                       Authentication auth) {

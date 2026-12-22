@@ -11,6 +11,7 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
@@ -52,6 +53,7 @@ public class AgentController {
     }
 
     @PostMapping
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> create(@Valid @RequestBody AgentPayload payload, Authentication auth) {
         if (agentRepository.existsByNameIgnoreCase(payload.name().trim())) {
             throw new IllegalStateException("An agent with name '" + payload.name() + "' already exists");
@@ -67,6 +69,7 @@ public class AgentController {
     }
 
     @PutMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> update(@PathVariable String id,
                                       @Valid @RequestBody AgentPayload payload,
                                       Authentication auth) {
@@ -82,6 +85,7 @@ public class AgentController {
     }
 
     @DeleteMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
     public Map<String, Object> delete(@PathVariable String id, Authentication auth) {
         String actor = auth == null ? "system" : auth.getName();
         AgentDefinition agent = agentRepository.findById(id)
