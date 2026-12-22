@@ -2,6 +2,7 @@ import React from 'react';
 
 const STYLES: Record<string, string> = {
   COMPLETED: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
+  COMPLETED_MOCK: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
   SUCCESS: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
   ACTIVE: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
   APPROVED: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
@@ -17,12 +18,17 @@ const STYLES: Record<string, string> = {
   ARCHIVED: 'bg-zinc-500/10 text-zinc-500 border-zinc-500/20',
 };
 
+const LABELS: Record<string, string> = {
+  COMPLETED_MOCK: 'MOCK RUN',
+};
+
 export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   const key = status.toUpperCase();
   const cls = STYLES[key] || STYLES.PENDING;
+  const label = LABELS[key] || key.replace('_', ' ');
   return (
     <span className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-medium font-mono tracking-tight ${cls}`}>
-      {key.replace('_', ' ')}
+      {label}
     </span>
   );
 };

@@ -87,7 +87,7 @@ export interface WorkflowExecution {
   id: string;
   workflowId: string;
   workflowName: string;
-  status: 'PENDING' | 'RUNNING' | 'AWAITING_APPROVAL' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  status: 'PENDING' | 'RUNNING' | 'AWAITING_APPROVAL' | 'COMPLETED' | 'COMPLETED_MOCK' | 'FAILED' | 'CANCELLED';
   currentStepIndex: number;
   currentStepId?: string | null;
   inputJson?: string | null;
@@ -99,6 +99,8 @@ export interface WorkflowExecution {
   cancelRequested: boolean;
   triggeredBy: string;
   llmProvider?: string | null;
+  llmModel?: string | null;
+  mockExecution?: boolean;
   startedAt: string;
   finishedAt?: string | null;
 }
@@ -174,6 +176,8 @@ export interface OverviewData {
   avgDurationMs: number;
   activeLlmProvider: string;
   activeLlmModel: string;
+  mockMode?: boolean;
+  llmError?: string | null;
   demoWorkflowId: string | null;
   recentExecutions: WorkflowExecution[];
 }
@@ -194,6 +198,8 @@ export interface SettingsData {
     activeProvider: string;
     activeModel: string;
     apiKeyConfigured: boolean;
+    mockMode?: boolean;
+    error?: string | null;
     baseUrl: string;
     timeoutSeconds: number;
   };

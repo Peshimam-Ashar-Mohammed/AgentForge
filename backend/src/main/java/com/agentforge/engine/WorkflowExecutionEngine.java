@@ -173,6 +173,7 @@ public class WorkflowExecutionEngine {
         executionRepository.save(exec);
 
         int totalTokens = exec.getTotalTokens();
+        boolean usedMockAi = false;
         Map<String, Object> lastOutput = stepOutputs.isEmpty() ? Map.of() :
                 stepEntities.stream()
                         .filter(s -> s.getStepOrder() < startIndex && s.getOutputJson() != null)
@@ -231,7 +232,8 @@ public class WorkflowExecutionEngine {
             stepRepository.save(stepEntity);
 
             Map<String, Object> resolvedConfig = interpolateMap(def.safeConfig(), inputMap, stepOutputs);
-            stepEntity.setInputJson(toJson(resolvedConfig));
+            Map<String, Object> stepInputLog = buildStepInputRecord(def, resolvedConfig, inputMap, stepOutputs);
+            stepEntity.setInputJson(toJson(stepInputLog));
 
             int maxAttempts = 1 + def.effectiveMaxRetries();
             Exception lastError = null;
@@ -286,6 +288,10 @@ public class WorkflowExecutionEngine {
 
             stepOutputs.put(def.id(), stepOutput);
             lastOutput = stepOutput;
+            if (Boolean.TRUE.equals(stepOutput.get("mockMode"))
+                    || "mock".equalsIgnoreCase(String.valueOf(stepOutput.getOrDefault("provider", "")))) {
+                usedMockAi = true;
+            }
 
             if (def.type() == Enums.StepType.REPORT_GENERATOR && stepOutput.containsKey("report")) {
                 exec.setReportJson(toJson(stepOutput.get("report")));
@@ -317,7 +323,7 @@ public class WorkflowExecutionEngine {
             }
         }
 
-        exec.setStatus(Enums.ExecutionStatus.COMPLETED);
+        exec.setStatus(usedMockAi ? Enums.ExecutionStatus.COMPLETED_MOCK : Enums.ExecutionStatus.COMPLETED);
         exec.setOutputJson(toJson(lastOutput));
         exec.setFinishedAt(Instant.now());
         exec.setTotalTokens(totalTokens);
@@ -325,9 +331,38 @@ public class WorkflowExecutionEngine {
         executionRepository.save(exec);
 
         auditLogRepository.save(new AuditLog(
-                "engine", "EXECUTION_COMPLETED", "WORKFLOW_EXECUTION", executionId,
+                "engine", usedMockAi ? "EXECUTION_COMPLETED_MOCK" : "EXECUTION_COMPLETED", "WORKFLOW_EXECUTION", executionId,
                 toJson(Map.of("durationMs", exec.getTotalDurationMs(), "totalTokens", totalTokens))
         ));
+    }
+
+    private Map<String, Object> buildStepInputRecord(WorkflowStepDef def,
+                                                     Map<String, Object> resolvedConfig,
+                                                     Map<String, Object> inputMap,
+                                                     Map<String, Map<String, Object>> stepOutputs) {
+        Map<String, Object> record = new LinkedHashMap<>();
+        if (def.type() == Enums.StepType.TOOL_CALL) {
+            record.put("toolName", def.toolName());
+            record.put("arguments", resolvedConfig);
+            return record;
+        }
+        if (def.type() == Enums.StepType.CONDITION) {
+            record.put("condition", def.condition());
+            record.put("evaluatedExpression", interpolateString(def.condition(), inputMap, stepOutputs));
+            return record;
+        }
+        if (def.prompt() != null && !def.prompt().isBlank()) {
+            record.put("prompt", interpolateString(def.prompt(), inputMap, stepOutputs));
+        }
+        record.put("workflowInput", inputMap);
+        record.put("contextStepIds", new ArrayList<>(stepOutputs.keySet()));
+        if (def.agentId() != null && !def.agentId().isBlank()) {
+            record.put("agentId", def.agentId());
+        }
+        if (!resolvedConfig.isEmpty()) {
+            record.put("config", resolvedConfig);
+        }
+        return record;
     }
 
     private record StepExecOutcome(Map<String, Object> output, int tokensUsed) {}
@@ -377,6 +412,7 @@ public class WorkflowExecutionEngine {
                         ctx
                 ));
                 Map<String, Object> out = new LinkedHashMap<>();
+                out.put("mockMode", "mock".equalsIgnoreCase(resp.providerName()));
                 out.put("provider", resp.providerName());
                 out.put("model", resp.model());
                 out.put("response", resp.content());
@@ -403,6 +439,7 @@ public class WorkflowExecutionEngine {
                     throw new RuntimeException(runResult.stopReason() + ": " + runResult.finalAnswer());
                 }
                 Map<String, Object> out = new LinkedHashMap<>();
+                out.put("mockMode", "mock".equalsIgnoreCase(runResult.providerName()));
                 out.put("agentName", agent.getName());
                 out.put("provider", runResult.providerName());
                 out.put("answer", runResult.finalAnswer());
@@ -435,6 +472,7 @@ public class WorkflowExecutionEngine {
 
                 Map<String, Object> reportMap = validateOrWrapReport(resp.content(), ctx, resp.providerName());
                 Map<String, Object> out = new LinkedHashMap<>();
+                out.put("mockMode", "mock".equalsIgnoreCase(resp.providerName()));
                 out.put("validated", true);
                 out.put("provider", resp.providerName());
                 out.put("report", reportMap);

@@ -1,14 +1,32 @@
 // AgentForge Cloudflare Edge Worker (Free Tier)
 // - Static assets are served FREE via Workers Static Assets (run_worker_first only for /api/*).
-// - When BACKEND_ORIGIN env var is set, /api/* transparently proxies to the Java 21 Spring Boot backend.
-// - Otherwise, serves an interactive free-tier edge demo API (in-memory per isolate) so the deployed UI is immediately usable.
+// - When BACKEND_ORIGIN is set, /api/* transparently proxies to the Java 21 Spring Boot + PostgreSQL backend.
+// - Supports real OpenAI-compatible chat completion APIs with native tool calling via server-side secrets:
+//     LLM_PROVIDER ("auto" | "openai" | "mock")
+//     LLM_BASE_URL (default: "https://api.openai.com/v1")
+//     LLM_API_KEY  (secret — never exposed to frontend or logged)
+//     LLM_MODEL    (default: "gpt-4o-mini")
+//     LLM_TIMEOUT_SECONDS (default: 45)
+//     GITHUB_TOKEN (optional secret for higher GitHub API rate limits)
+// - Never silently falls back to mock when a real provider is explicitly configured or fails.
 
-const SAFE_DOMAINS = ['api.github.com', 'raw.githubusercontent.com', 'httpbin.org', 'jsonplaceholder.typicode.com'];
+const SAFE_DOMAINS = [
+  'api.github.com',
+  'raw.githubusercontent.com',
+  'httpbin.org',
+  'jsonplaceholder.typicode.com',
+];
 
-const TOOLS = [
+const MAX_FILE_BYTES = 100_000;
+const DEFAULT_FILE_BYTES = 24_000;
+const MAX_TREE_ENTRIES = 200;
+const MAX_HTTP_RESPONSE_CHARS = 16_000;
+const MAX_CONTEXT_CHARS = 28_000;
+
+export const TOOLS = [
   {
     name: 'calculator',
-    description: 'Evaluates arithmetic expressions safely using a recursive-descent parser (no eval).',
+    description: 'Evaluates arithmetic expressions safely using a recursive-descent parser (no eval or code execution).',
     category: 'utility',
     sensitive: false,
     safetyNote: 'Pure in-memory math parser. Supports +, -, *, /, %, ^, parentheses.',
@@ -37,19 +55,60 @@ const TOOLS = [
     description: 'Read-only HTTP GET strictly against explicitly allowlisted safe domains with SSRF protection.',
     category: 'network',
     sensitive: false,
-    safetyNote: 'Blocks localhost, private IPs, metadata hosts, and domains outside the allowlist.',
+    safetyNote: 'Blocks localhost, private IPs, metadata hosts, credentials, redirects, and domains outside the allowlist.',
     inputSchema: [
-      { name: 'url', type: 'string', description: 'HTTPS URL on an allowlisted domain', required: true },
+      { name: 'url', type: 'string', description: 'HTTPS/HTTP URL on an allowlisted domain', required: true },
+      { name: 'timeoutSeconds', type: 'number', description: 'Request timeout (1-20 seconds)', required: false, defaultValue: 10 },
     ],
   },
   {
     name: 'github_repo',
-    description: 'Retrieves repository metadata from the official GitHub REST API.',
+    description: 'Retrieves real repository metadata, languages, and README excerpt via the official GitHub REST API.',
     category: 'integration',
     sensitive: false,
-    safetyNote: 'Read-only requests to api.github.com with deterministic fallback if rate-limited.',
+    safetyNote: 'Read-only requests to api.github.com. Uses optional GITHUB_TOKEN secret. Fails honestly on API errors.',
+    inputSchema: [
+      { name: 'repoUrl', type: 'string', description: 'GitHub URL (https://github.com/owner/repo) or owner/repo', required: true },
+      { name: 'includeReadme', type: 'boolean', description: 'Include decoded README excerpt', required: false, defaultValue: true },
+      { name: 'includeLanguages', type: 'boolean', description: 'Include language byte breakdown', required: false, defaultValue: true },
+    ],
+  },
+  {
+    name: 'github_tree',
+    description: 'Retrieves the actual repository file tree via the official GitHub Git Trees REST API.',
+    category: 'integration',
+    sensitive: false,
+    safetyNote: 'Read-only api.github.com request. Caps entries to prevent excessive token usage.',
     inputSchema: [
       { name: 'repoUrl', type: 'string', description: 'GitHub URL or owner/repo', required: true },
+      { name: 'branch', type: 'string', description: 'Branch name (defaults to repository default_branch)', required: false },
+      { name: 'maxEntries', type: 'number', description: 'Max file entries to return (1-200)', required: false, defaultValue: 100 },
+      { name: 'includeBlobsOnly', type: 'boolean', description: 'Return only files (blobs), excluding directories', required: false, defaultValue: true },
+    ],
+  },
+  {
+    name: 'github_file',
+    description: 'Reads the actual text content of a single file from a GitHub repository via the official Contents API.',
+    category: 'integration',
+    sensitive: false,
+    safetyNote: 'Read-only api.github.com request. Rejects binary/oversized payloads and caps decoded size.',
+    inputSchema: [
+      { name: 'repoUrl', type: 'string', description: 'GitHub URL or owner/repo', required: true },
+      { name: 'path', type: 'string', description: 'File path relative to repository root (e.g. Interpreter.java)', required: true },
+      { name: 'ref', type: 'string', description: 'Optional branch, tag, or commit SHA', required: false },
+      { name: 'maxBytes', type: 'number', description: 'Max UTF-8 characters returned (default 24000, max 100000)', required: false, defaultValue: DEFAULT_FILE_BYTES },
+    ],
+  },
+  {
+    name: 'github_commits',
+    description: 'Retrieves recent commit history for a GitHub repository via the official Commits API.',
+    category: 'integration',
+    sensitive: false,
+    safetyNote: 'Read-only api.github.com request. Supports optional ref and bounded perPage limit.',
+    inputSchema: [
+      { name: 'repoUrl', type: 'string', description: 'GitHub URL or owner/repo', required: true },
+      { name: 'perPage', type: 'number', description: 'Number of commits (1-30)', required: false, defaultValue: 10 },
+      { name: 'ref', type: 'string', description: 'Optional branch, tag, or SHA', required: false },
     ],
   },
   {
@@ -79,7 +138,7 @@ const TOOLS = [
   },
 ];
 
-// Per-isolate demo state, lazily initialized inside fetch handler (Workers forbid random/time in global scope)
+// Lazy per-isolate state (Workers forbid crypto.randomUUID / time in global scope)
 let _state = null;
 function getState() {
   if (!_state) {
@@ -100,23 +159,20 @@ function createSeedState() {
   const ts = nowIso();
   const analystId = 'agent-repo-analyst';
   const opsId = 'agent-ops-assistant';
-  const demoWfId = 'wf-github-demo';
-  const approvalWfId = 'wf-approval-gate';
-  const branchWfId = 'wf-branch-router';
 
   return {
     agents: [
       {
         id: analystId,
         name: 'Repository Analyst',
-        description: 'Researches public GitHub repositories, analyzes metadata, and prepares concise engineering briefs.',
-        systemPrompt: 'Use registered tools to gather factual metadata before summarizing.',
+        description: 'Inspects real GitHub repositories (metadata, file tree, source files, commits) using registered tools and produces evidence-grounded engineering audits.',
+        systemPrompt: 'You are a principal software architect performing a deep engineering audit. Use permitted GitHub tools to inspect actual source files before making claims. Reference real file paths, classes, methods, and observed behavior. Never invent findings.',
         modelName: 'auto',
-        maxSteps: 6,
+        maxSteps: 8,
         maxDurationSeconds: 90,
         maxRetries: 2,
-        tokenBudget: 6000,
-        allowedTools: ['github_repo', 'text_json', 'datetime', 'workflow_log'],
+        tokenBudget: 16000,
+        allowedTools: ['github_repo', 'github_tree', 'github_file', 'github_commits', 'text_json', 'datetime', 'workflow_log'],
         active: true,
         createdBy: 'system',
         createdAt: ts,
@@ -126,12 +182,12 @@ function createSeedState() {
         id: opsId,
         name: 'Operations Assistant',
         description: 'Runs safe utility calculations, timestamp checks, allowlisted HTTP probes, and structured logs.',
-        systemPrompt: 'Validate all tool arguments and respect bounded execution limits.',
+        systemPrompt: 'Validate all tool arguments, respect bounded execution limits, and return concise grounded results.',
         modelName: 'auto',
         maxSteps: 5,
         maxDurationSeconds: 60,
         maxRetries: 1,
-        tokenBudget: 4000,
+        tokenBudget: 6000,
         allowedTools: ['calculator', 'datetime', 'http_get', 'text_json', 'workflow_log'],
         active: true,
         createdBy: 'system',
@@ -141,12 +197,12 @@ function createSeedState() {
     ],
     workflows: [
       {
-        id: demoWfId,
-        name: 'Research my GitHub repository and generate a project report',
-        description: 'Retrieves GitHub repository metadata, runs a bounded agent review, summarizes findings, validates a structured JSON report, and logs completion.',
+        id: 'wf-filza-audit',
+        name: 'Filza Interpreter — Deep Engineering Audit',
+        description: 'Retrieves real repository metadata, file tree, Interpreter.java, Main.java, Value.java, ReadMe.txt, and First.flz from GitHub, then executes a real LLM deep engineering audit grounded in the retrieved source code.',
         triggerType: 'MANUAL',
         triggerConfig: {},
-        defaultInput: { repoUrl: 'https://github.com/spring-projects/spring-boot' },
+        defaultInput: { repo_url: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter' },
         status: 'ACTIVE',
         version: 1,
         demo: true,
@@ -154,18 +210,117 @@ function createSeedState() {
         createdAt: ts,
         updatedAt: ts,
         steps: [
-          { id: 'fetch_repo', name: 'Fetch GitHub Metadata', type: 'TOOL_CALL', toolName: 'github_repo', config: { repoUrl: '{{input.repoUrl}}' }, maxRetries: 2, requireApproval: false, description: 'Calls the official GitHub REST API.' },
-          { id: 'timestamp', name: 'Record Analysis Timestamp', type: 'TOOL_CALL', toolName: 'datetime', config: { operation: 'now', timezone: 'UTC' }, maxRetries: 1, requireApproval: false, description: 'Captures UTC timestamp.' },
-          { id: 'agent_review', name: 'Agent Findings Review', type: 'AGENT_TASK', agentId: analystId, prompt: 'Inspect repository {{steps.fetch_repo.output.fullName}} and prepare observations.', config: {}, maxRetries: 1, requireApproval: false, description: 'Runs bounded Repository Analyst agent loop.' },
-          { id: 'summarize_findings', name: 'Synthesize Executive Summary', type: 'LLM_PROMPT', prompt: 'Summarize technical profile and maintenance posture for {{steps.fetch_repo.output.fullName}}.', config: {}, maxRetries: 1, requireApproval: false, description: 'Summarizes findings via mock provider.' },
-          { id: 'generate_report', name: 'Generate Structured Project Report', type: 'REPORT_GENERATOR', prompt: 'Generate validated JSON project report for {{steps.fetch_repo.output.fullName}}.', config: {}, maxRetries: 1, requireApproval: false, description: 'Persists structured JSON report.' },
-          { id: 'audit_log', name: 'Log Report Completion', type: 'TOOL_CALL', toolName: 'workflow_log', config: { level: 'INFO', tag: 'github-demo', message: 'Structured report generated for {{steps.fetch_repo.output.fullName}}' }, maxRetries: 0, requireApproval: false, description: 'Records completion log.' },
+          {
+            id: 'fetch_metadata',
+            name: 'Fetch Repository Metadata',
+            type: 'TOOL_CALL',
+            toolName: 'github_repo',
+            config: { repoUrl: '{{input.repo_url}}', includeReadme: true, includeLanguages: true },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Retrieves metadata, stars, branch, and languages via the official GitHub REST API.',
+          },
+          {
+            id: 'fetch_tree',
+            name: 'Fetch Repository File Tree',
+            type: 'TOOL_CALL',
+            toolName: 'github_tree',
+            config: { repoUrl: '{{input.repo_url}}', maxEntries: 100, includeBlobsOnly: true },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Lists actual repository files via GitHub Git Trees API.',
+          },
+          {
+            id: 'read_interpreter',
+            name: 'Read Interpreter.java',
+            type: 'TOOL_CALL',
+            toolName: 'github_file',
+            config: { repoUrl: '{{input.repo_url}}', path: 'Interpreter.java', maxBytes: 30000 },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Reads actual Interpreter.java source code.',
+          },
+          {
+            id: 'read_main',
+            name: 'Read Main.java',
+            type: 'TOOL_CALL',
+            toolName: 'github_file',
+            config: { repoUrl: '{{input.repo_url}}', path: 'Main.java', maxBytes: 15000 },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Reads actual Main.java entrypoint source code.',
+          },
+          {
+            id: 'read_value',
+            name: 'Read Value.java',
+            type: 'TOOL_CALL',
+            toolName: 'github_file',
+            config: { repoUrl: '{{input.repo_url}}', path: 'Value.java', maxBytes: 15000 },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Reads actual Value.java runtime value representation.',
+          },
+          {
+            id: 'read_readme',
+            name: 'Read ReadMe.txt',
+            type: 'TOOL_CALL',
+            toolName: 'github_file',
+            config: { repoUrl: '{{input.repo_url}}', path: 'ReadMe.txt', maxBytes: 12000 },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Reads repository documentation.',
+          },
+          {
+            id: 'read_sample',
+            name: 'Read Sample Script (First.flz)',
+            type: 'TOOL_CALL',
+            toolName: 'github_file',
+            config: { repoUrl: '{{input.repo_url}}', path: 'First.flz', maxBytes: 8000 },
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Reads sample Filza source file.',
+          },
+          {
+            id: 'agent_audit',
+            name: 'Agent Deep Code Review',
+            type: 'AGENT_TASK',
+            agentId: analystId,
+            prompt: 'Perform a deep engineering review of {{steps.fetch_metadata.output.fullName}} ({{input.repo_url}}). Examine language design, interpreter architecture, runtime values (Value.java), parsing and evaluation (Interpreter.java, Main.java), sample script (First.flz), documentation (ReadMe.txt), error handling, maintainability, testing gaps, and concrete improvement opportunities. Cite actual filenames and method names directly from the retrieved source code. You may call github_commits if commit history adds context. Never invent findings.',
+            config: {},
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Runs bounded tool-assisted agent analysis grounded in actual retrieved source files.',
+          },
+          {
+            id: 'generate_report',
+            name: 'Generate Structured Engineering Audit Report',
+            type: 'REPORT_GENERATOR',
+            prompt: 'Using ONLY the retrieved source code and agent analysis for {{steps.fetch_metadata.output.fullName}}, produce a structured JSON engineering audit report with keys: title, executiveSummary, repository, metrics, techStack, keyFindings (specific observations referencing actual files and methods across language design, architecture, runtime values, parsing/evaluation, error handling, maintainability, and testing), recommendations (prioritized concrete improvements), generatedAt.',
+            config: {},
+            maxRetries: 1,
+            requireApproval: false,
+            description: 'Generates and validates the final structured audit report using the configured real LLM provider.',
+          },
+          {
+            id: 'audit_log',
+            name: 'Log Audit Completion',
+            type: 'TOOL_CALL',
+            toolName: 'workflow_log',
+            config: {
+              level: 'INFO',
+              tag: 'filza-audit',
+              message: 'Completed engineering audit for {{steps.fetch_metadata.output.fullName}}',
+            },
+            maxRetries: 0,
+            requireApproval: false,
+            description: 'Records structured completion log.',
+          },
         ],
       },
       {
-        id: approvalWfId,
+        id: 'wf-approval-gate',
         name: 'Production Change Gate (Human Approval)',
-        description: 'Demonstrates bounded execution pausing for explicit human approval before proceeding with consequential actions.',
+        description: 'Calculates deployment cost with a safe parser and pauses for explicit human approval before proceeding.',
         triggerType: 'MANUAL',
         triggerConfig: {},
         defaultInput: { serviceName: 'billing-worker', instances: 4, hourlyRate: 0.19 },
@@ -182,7 +337,7 @@ function createSeedState() {
         ],
       },
       {
-        id: branchWfId,
+        id: 'wf-branch-router',
         name: 'Conditional Triage Router (Branching)',
         description: 'Evaluates safe comparator condition ({{input.stars}} >= 1000) to route repositories between high-priority and standard queues.',
         triggerType: 'MANUAL',
@@ -207,7 +362,7 @@ function createSeedState() {
     toolCalls: {},
     approvals: [],
     auditLogs: [
-      { id: uid(), actor: 'system', action: 'EDGE_DEMO_INITIALIZED', resourceType: 'SYSTEM', resourceId: 'cloudflare-free', detailsJson: '{"mode":"edge-demo"}', createdAt: ts },
+      { id: uid(), actor: 'system', action: 'EDGE_INITIALIZED', resourceType: 'SYSTEM', resourceId: 'cloudflare-workers', detailsJson: '{}', createdAt: ts },
     ],
   };
 }
@@ -219,7 +374,12 @@ function json(data, status = 200) {
   });
 }
 
-function interpolate(str, input, outputs) {
+function truncate(str, max) {
+  const s = String(str ?? '');
+  return s.length > max ? `${s.slice(0, max)}\n...[truncated ${s.length - max} chars]` : s;
+}
+
+export function interpolate(str, input, outputs) {
   if (typeof str !== 'string' || !str.includes('{{')) return str;
   return str.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*}}/g, (_, expr) => {
     const parts = expr.split('.');
@@ -235,16 +395,22 @@ function interpolate(str, input, outputs) {
   });
 }
 
-function interpolateObj(obj, input, outputs) {
+export function interpolateObj(obj, input, outputs) {
   const out = {};
   for (const [k, v] of Object.entries(obj || {})) {
-    out[k] = typeof v === 'string' ? interpolate(v, input, outputs) : v;
+    if (typeof v === 'string') {
+      out[k] = interpolate(v, input, outputs);
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = interpolateObj(v, input, outputs);
+    } else {
+      out[k] = v;
+    }
   }
   return out;
 }
 
-// Pure recursive-descent arithmetic parser (no eval / Function)
-function evalMath(expr) {
+// Safe recursive-descent arithmetic parser (no eval / Function)
+export function evalMath(expr) {
   const s = String(expr || '').trim();
   if (!s || s.length > 300) throw new Error('Expression must be 1-300 characters');
   let pos = -1;
@@ -291,7 +457,7 @@ function evalMath(expr) {
   return result;
 }
 
-function evalCondition(raw, input, outputs) {
+export function evalCondition(raw, input, outputs) {
   const resolved = String(interpolate(String(raw || ''), input, outputs)).trim();
   for (const op of ['>=', '<=', '==', '!=', '>', '<']) {
     const idx = resolved.indexOf(op);
@@ -315,15 +481,211 @@ function evalCondition(raw, input, outputs) {
   return resolved.toLowerCase() === 'true';
 }
 
-function parseGitHub(raw) {
+export function parseGitHub(raw) {
   const v = String(raw || '').trim();
-  const path = v.startsWith('http') ? new URL(v).pathname.replace(/^\/repos\//, '') : v;
+  if (!v) throw new Error('GitHub repository URL or owner/repo is required');
+  let path;
+  if (v.startsWith('http://') || v.startsWith('https://')) {
+    const u = new URL(v);
+    const host = u.hostname.toLowerCase();
+    if (!['github.com', 'www.github.com', 'api.github.com'].includes(host)) {
+      throw new Error('Only github.com repository URLs are accepted');
+    }
+    path = u.pathname.replace(/^\/repos\//, '');
+  } else {
+    path = v;
+  }
   const parts = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/, '').split('/');
-  if (parts.length < 2) throw new Error('Expected owner/repo or https://github.com/owner/repo');
+  if (parts.length < 2 || !/^[A-Za-z0-9_.-]+$/.test(parts[0]) || !/^[A-Za-z0-9_.-]+$/.test(parts[1])) {
+    throw new Error("Expected format 'owner/repo' or 'https://github.com/owner/repo'");
+  }
   return [parts[0], parts[1]];
 }
 
-async function execTool(name, args = {}) {
+function decodeBase64Utf8(b64) {
+  const clean = String(b64 || '').replace(/\s+/g, '');
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+function ghHeaders(env) {
+  const h = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'AgentForge/0.2',
+  };
+  if (env?.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim()) {
+    h.Authorization = `Bearer ${String(env.GITHUB_TOKEN).trim()}`;
+  }
+  return h;
+}
+
+async function fetchGitHubJson(url, env, timeoutMs = 15000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { headers: ghHeaders(env), signal: ctrl.signal });
+    if (r.status === 403 || r.status === 429) {
+      const remaining = r.headers.get('x-ratelimit-remaining');
+      if (remaining === '0' || r.status === 429) {
+        const reset = r.headers.get('x-ratelimit-reset');
+        throw new Error(`GitHub API rate limit exceeded (reset=${reset || 'unknown'}). Configure GITHUB_TOKEN secret for higher limits.`);
+      }
+    }
+    if (!r.ok) {
+      let msg = `GitHub API HTTP ${r.status}`;
+      try {
+        const err = await r.json();
+        if (err?.message) msg = `GitHub API HTTP ${r.status}: ${err.message}`;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    return await r.json();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`GitHub API request timed out after ${timeoutMs}ms`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function resolveLlmConfig(env = {}) {
+  const configuredMode = String(env.LLM_PROVIDER || 'auto').trim().toLowerCase();
+  const apiKey = env.LLM_API_KEY ? String(env.LLM_API_KEY).trim() : '';
+  const hasApiKey = apiKey.length > 0;
+  const baseUrl = String(env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const model = String(env.LLM_MODEL || 'gpt-4o-mini').trim();
+  const timeoutSeconds = Math.max(5, Math.min(120, Number(env.LLM_TIMEOUT_SECONDS || 45)));
+
+  if (configuredMode === 'mock' || configuredMode === 'mock-edge') {
+    return { mode: 'mock', configuredMode, providerName: 'mock-edge', model: 'mock-edge-v1', baseUrl, apiKey: '', hasApiKey, timeoutSeconds, isMock: true };
+  }
+  if (configuredMode === 'openai' || configuredMode === 'openai-compatible') {
+    if (!hasApiKey) {
+      return { mode: 'error', configuredMode, providerName: 'openai-compatible', model, baseUrl, apiKey: '', hasApiKey: false, timeoutSeconds, isMock: false, error: 'LLM_PROVIDER is set to openai, but LLM_API_KEY secret is not configured.' };
+    }
+    return { mode: 'openai', configuredMode, providerName: 'openai-compatible', model, baseUrl, apiKey, hasApiKey: true, timeoutSeconds, isMock: false };
+  }
+  // auto mode: use real OpenAI-compatible provider whenever key is present; otherwise explicit mock-edge
+  if (hasApiKey) {
+    return { mode: 'openai', configuredMode, providerName: 'openai-compatible', model, baseUrl, apiKey, hasApiKey: true, timeoutSeconds, isMock: false };
+  }
+  return { mode: 'mock', configuredMode, providerName: 'mock-edge', model: 'mock-edge-v1', baseUrl, apiKey: '', hasApiKey: false, timeoutSeconds, isMock: true };
+}
+
+function buildOpenAiTools(toolDefs) {
+  return (toolDefs || []).map((t) => {
+    const properties = {};
+    const required = [];
+    for (const f of t.inputSchema || []) {
+      const jsonType = f.type === 'number' ? 'number' : f.type === 'boolean' ? 'boolean' : 'string';
+      properties[f.name] = { type: jsonType, description: f.description || '' };
+      if (f.required) required.push(f.name);
+    }
+    return {
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description || '',
+        parameters: { type: 'object', properties, required },
+      },
+    };
+  });
+}
+
+export async function callOpenAiCompatible({ config, systemPrompt, messages, tools, maxTokens = 1600, modelOverride }) {
+  if (!config.hasApiKey) {
+    throw new Error('OpenAI-compatible provider requires LLM_API_KEY secret.');
+  }
+  const model = modelOverride && modelOverride !== 'auto' ? modelOverride : config.model;
+  const payload = {
+    model,
+    messages: [
+      ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+      ...messages,
+    ],
+    temperature: 0.2,
+    max_tokens: Math.max(128, Math.min(4096, maxTokens)),
+  };
+  if (tools && tools.length > 0) {
+    payload.tools = buildOpenAiTools(tools);
+    payload.tool_choice = 'auto';
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), config.timeoutSeconds * 1000);
+  try {
+    const resp = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) {
+      let detail = '';
+      try {
+        const errBody = await resp.json();
+        detail = errBody?.error?.message || '';
+      } catch { /* ignore */ }
+      if (resp.status === 401 || resp.status === 403) {
+        throw new Error(`LLM authentication failed (HTTP ${resp.status}). Verify LLM_API_KEY secret.${detail ? ' ' + detail : ''}`);
+      }
+      if (resp.status === 429) {
+        throw new Error(`LLM rate limit exceeded (HTTP 429).${detail ? ' ' + detail : ''}`);
+      }
+      throw new Error(`LLM provider returned HTTP ${resp.status}.${detail ? ' ' + detail : ''}`);
+    }
+    const data = await resp.json();
+    const choice = data?.choices?.[0];
+    if (!choice?.message) {
+      throw new Error('LLM provider returned empty choices array.');
+    }
+    const msg = choice.message;
+    const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const parsedCalls = [];
+    for (const tc of rawToolCalls) {
+      const name = tc?.function?.name;
+      if (!name) continue;
+      let args = {};
+      try {
+        args = typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments || '{}') : (tc.function.arguments || {});
+      } catch {
+        args = {};
+      }
+      parsedCalls.push({ id: tc.id || uid(), name, arguments: args });
+    }
+
+    const usage = data.usage || {};
+    const promptTokens = Number(usage.prompt_tokens || 0);
+    const completionTokens = Number(usage.completion_tokens || 0);
+    const totalTokens = Number(usage.total_tokens || promptTokens + completionTokens);
+
+    return {
+      provider: 'openai-compatible',
+      model: data.model || model,
+      content: typeof msg.content === 'string' ? msg.content : '',
+      toolCalls: parsedCalls,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      finishReason: choice.finish_reason || 'stop',
+    };
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      throw new Error(`LLM request timed out after ${config.timeoutSeconds}s`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function execTool(name, args = {}, env = {}) {
   const t0 = Date.now();
   try {
     let output = {};
@@ -349,53 +711,129 @@ async function execTool(name, args = {}) {
       const u = new URL(String(args.url || ''));
       const host = u.hostname.toLowerCase();
       if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Only HTTP/HTTPS URLs are permitted');
+      if (u.username || u.password) throw new Error('URLs containing credentials are not permitted');
       if (!SAFE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) {
         throw new Error(`Host '${host}' is not in the configured safe domain allowlist: ${SAFE_DOMAINS.join(', ')}`);
       }
-      const r = await fetch(u.toString(), { headers: { 'User-Agent': 'AgentForge-Edge/0.1' }, redirect: 'manual' });
-      const body = (await r.text()).slice(0, 4000);
-      output = { url: u.toString(), statusCode: r.status, contentType: r.headers.get('content-type') || 'unknown', body };
+      const timeoutMs = Math.max(1, Math.min(20, Number(args.timeoutSeconds || 10))) * 1000;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const r = await fetch(u.toString(), { headers: { 'User-Agent': 'AgentForge/0.2' }, redirect: 'manual', signal: ctrl.signal });
+        const rawBody = await r.text();
+        const truncated = rawBody.length > MAX_HTTP_RESPONSE_CHARS;
+        output = {
+          url: u.toString(),
+          statusCode: r.status,
+          contentType: r.headers.get('content-type') || 'unknown',
+          bodyLength: rawBody.length,
+          truncated,
+          body: truncated ? rawBody.slice(0, MAX_HTTP_RESPONSE_CHARS) : rawBody,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
     } else if (name === 'github_repo') {
       const [owner, repo] = parseGitHub(args.repoUrl);
-      try {
-        const r = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
-          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'AgentForge-Edge/0.1' },
-        });
-        if (!r.ok) throw new Error(`GitHub HTTP ${r.status}`);
-        const d = await r.json();
-        output = {
-          source: 'github_api',
-          fullName: d.full_name,
-          owner,
-          name: d.name,
-          htmlUrl: d.html_url,
-          description: d.description || 'No description provided.',
-          primaryLanguage: d.language || 'Unknown',
-          stars: d.stargazers_count || 0,
-          forks: d.forks_count || 0,
-          openIssues: d.open_issues_count || 0,
-          defaultBranch: d.default_branch || 'main',
-          license: d.license?.spdx_id || 'None',
-          languages: { [d.language || 'Unknown']: d.size || 1000 },
-        };
-      } catch (err) {
-        output = {
-          source: 'deterministic_mock_fallback',
-          fallbackReason: String(err.message || err),
-          fullName: `${owner}/${repo}`,
-          owner,
-          name: repo,
-          htmlUrl: `https://github.com/${owner}/${repo}`,
-          description: `Snapshot metadata for ${owner}/${repo} (GitHub API unavailable or rate-limited).`,
-          primaryLanguage: 'Java',
-          stars: 12480,
-          forks: 2310,
-          openIssues: 142,
-          defaultBranch: 'main',
-          license: 'Apache-2.0',
-          languages: { Java: 684200, TypeScript: 142500, Shell: 8200 },
-        };
+      const d = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}`, env);
+      output = {
+        source: 'github_api',
+        fullName: d.full_name,
+        owner,
+        name: d.name,
+        htmlUrl: d.html_url,
+        description: d.description || 'No description provided.',
+        primaryLanguage: d.language || 'Unknown',
+        stars: d.stargazers_count || 0,
+        forks: d.forks_count || 0,
+        openIssues: d.open_issues_count || 0,
+        defaultBranch: d.default_branch || 'main',
+        topics: d.topics || [],
+        license: d.license?.spdx_id || d.license?.name || 'None',
+        sizeKb: d.size || 0,
+        updatedAt: d.updated_at || '',
+        pushedAt: d.pushed_at || '',
+      };
+      if (args.includeLanguages !== false) {
+        try {
+          output.languages = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/languages`, env);
+        } catch {
+          output.languages = {};
+        }
       }
+      if (args.includeReadme !== false) {
+        try {
+          const rm = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/readme`, env);
+          if (rm?.content) {
+            output.readmeExcerpt = truncate(decodeBase64Utf8(rm.content), 4000);
+          }
+        } catch {
+          output.readmeExcerpt = '';
+        }
+      }
+    } else if (name === 'github_tree') {
+      const [owner, repo] = parseGitHub(args.repoUrl);
+      let branch = args.branch ? String(args.branch).trim() : '';
+      if (!branch) {
+        const meta = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}`, env);
+        branch = meta.default_branch || 'main';
+      }
+      const treeResp = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, env);
+      const blobsOnly = args.includeBlobsOnly !== false;
+      const maxEntries = Math.max(1, Math.min(MAX_TREE_ENTRIES, Number(args.maxEntries || 100)));
+      const filtered = (treeResp.tree || []).filter((item) => !blobsOnly || item.type === 'blob');
+      const truncated = filtered.length > maxEntries || Boolean(treeResp.truncated);
+      output = {
+        source: 'github_api',
+        fullName: `${owner}/${repo}`,
+        branch,
+        totalEntries: filtered.length,
+        truncated,
+        files: filtered.slice(0, maxEntries).map((item) => ({ path: item.path, type: item.type, size: item.size || 0 })),
+      };
+    } else if (name === 'github_file') {
+      const [owner, repo] = parseGitHub(args.repoUrl);
+      const relPath = String(args.path || '').trim().replace(/^\/+/, '');
+      if (!relPath) throw new Error("Missing required argument 'path'");
+      if (relPath.includes('..')) throw new Error('Invalid file path (path traversal rejected)');
+      const encodedPath = relPath.split('/').map(encodeURIComponent).join('/');
+      const qs = args.ref ? `?ref=${encodeURIComponent(String(args.ref).trim())}` : '';
+      const data = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}${qs}`, env);
+      if (Array.isArray(data)) {
+        throw new Error(`Path '${relPath}' is a directory. Use github_tree to list files.`);
+      }
+      if (data.encoding !== 'base64' || !data.content) {
+        throw new Error(`File '${relPath}' could not be decoded as UTF-8 text (size=${data.size || 0}).`);
+      }
+      const maxBytes = Math.max(500, Math.min(MAX_FILE_BYTES, Number(args.maxBytes || DEFAULT_FILE_BYTES)));
+      const decoded = decodeBase64Utf8(data.content);
+      const truncated = decoded.length > maxBytes;
+      output = {
+        source: 'github_api',
+        fullName: `${owner}/${repo}`,
+        path: data.path,
+        sha: data.sha,
+        size: data.size,
+        truncated,
+        content: truncated ? `${decoded.slice(0, maxBytes)}\n...[truncated]` : decoded,
+      };
+    } else if (name === 'github_commits') {
+      const [owner, repo] = parseGitHub(args.repoUrl);
+      const perPage = Math.max(1, Math.min(30, Number(args.perPage || 10)));
+      const qs = new URLSearchParams({ per_page: String(perPage) });
+      if (args.ref) qs.set('sha', String(args.ref).trim());
+      const list = await fetchGitHubJson(`https://api.github.com/repos/${owner}/${repo}/commits?${qs}`, env);
+      output = {
+        source: 'github_api',
+        fullName: `${owner}/${repo}`,
+        count: list.length,
+        commits: list.map((c) => ({
+          sha: String(c.sha || '').slice(0, 7),
+          message: String(c.commit?.message || '').split('\n')[0],
+          author: c.commit?.author?.name || c.author?.login || 'unknown',
+          date: c.commit?.author?.date || '',
+        })),
+      };
     } else if (name === 'text_json') {
       const op = String(args.operation || 'stats').toLowerCase();
       const input = String(args.input ?? '');
@@ -420,7 +858,7 @@ async function execTool(name, args = {}) {
       }
     } else if (name === 'workflow_log') {
       if (!args.message) throw new Error("Missing required argument 'message'");
-      output = { logged: true, level: String(args.level || 'INFO').toUpperCase(), tag: args.tag || 'workflow', message: String(args.message).slice(0, 1000), timestamp: nowIso() };
+      output = { logged: true, level: String(args.level || 'INFO').toUpperCase(), tag: args.tag || 'workflow', message: truncate(args.message, 1000), timestamp: nowIso() };
     } else {
       throw new Error(`Unknown tool: ${name}`);
     }
@@ -430,11 +868,194 @@ async function execTool(name, args = {}) {
   }
 }
 
-async function runWorkflow(wf, input, actor) {
-  const state = getState();
+function buildStepContextSummary(stepOutputs) {
+  const sections = [];
+  for (const [stepId, out] of Object.entries(stepOutputs || {})) {
+    const serialized = JSON.stringify(out);
+    sections.push(`--- Step '${stepId}' output ---\n${truncate(serialized, 5500)}`);
+  }
+  return truncate(sections.join('\n\n'), MAX_CONTEXT_CHARS);
+}
+
+async function runAgentLoop({ exec, stepDef, agent, taskPrompt, input, stepOutputs, env, toolCalls }) {
+  const config = resolveLlmConfig(env);
+  if (config.mode === 'error') {
+    throw new Error(config.error);
+  }
+
+  const maxSteps = Math.max(1, Math.min(12, Number(agent.maxSteps || 6)));
+  const maxDurationMs = Math.max(5, Number(agent.maxDurationSeconds || 90)) * 1000;
+  const maxRetries = Math.max(0, Math.min(3, Number(agent.maxRetries || 1)));
+  const tokenBudget = Math.max(200, Number(agent.tokenBudget || 12000));
+  const allowedNames = new Set(agent.allowedTools || []);
+  const allowedTools = TOOLS.filter((t) => allowedNames.has(t.name));
+
+  const contextSummary = buildStepContextSummary(stepOutputs);
+  const startTime = Date.now();
+  const trace = [];
+  const seenSignatures = new Set();
+  let totalTokens = 0;
+
+  // Honest mock path — NEVER pretend real source-code reasoning occurred
+  if (config.isMock) {
+    return {
+      isMock: true,
+      provider: 'mock-edge',
+      model: config.model,
+      stopReason: 'MOCK_MODE',
+      iterations: 1,
+      tokensUsed: 0,
+      durationMs: Date.now() - startTime,
+      answer: `[MOCK MODE — No real LLM API key configured]\n\nTask received:\n${taskPrompt}\n\nPrior step evidence keys: ${Object.keys(stepOutputs).join(', ') || 'none'}.\n\nTo run genuine AI source-code analysis, configure LLM_API_KEY (and optionally LLM_BASE_URL, LLM_MODEL) as Cloudflare Worker secrets and re-run this workflow.`,
+      trace: [{ iteration: 1, decision: 'mock_placeholder', note: 'LLM_API_KEY not configured' }],
+    };
+  }
+
+  const messages = [
+    {
+      role: 'user',
+      content: [
+        `TASK:\n${taskPrompt}`,
+        `WORKFLOW INPUT JSON:\n${JSON.stringify(input || {}, null, 2)}`,
+        contextSummary ? `PREVIOUS STEP OUTPUTS:\n${contextSummary}` : '',
+        `CONSTRAINTS: maxSteps=${maxSteps}, tokenBudget=${tokenBudget}. Ground every claim in retrieved evidence. Do not invent facts or method names.`,
+      ].filter(Boolean).join('\n\n'),
+    },
+  ];
+
+  for (let iteration = 1; iteration <= maxSteps; iteration++) {
+    if (exec.cancelRequested) {
+      throw new Error('CANCELLED: Execution cancelled by user.');
+    }
+    if (Date.now() - startTime > maxDurationMs) {
+      throw new Error(`TIMEOUT: Agent exceeded maxDurationSeconds (${agent.maxDurationSeconds || 90}s).`);
+    }
+    if (totalTokens >= tokenBudget) {
+      throw new Error(`TOKEN_BUDGET_EXCEEDED: Agent reached token budget (${totalTokens}/${tokenBudget}).`);
+    }
+
+    const remainingTokens = Math.max(128, Math.min(2048, tokenBudget - totalTokens));
+    const resp = await callOpenAiCompatible({
+      config,
+      systemPrompt: agent.systemPrompt || 'Use permitted tools to gather evidence and return a concise, factual engineering analysis.',
+      messages,
+      tools: allowedTools,
+      maxTokens: remainingTokens,
+      modelOverride: agent.modelName,
+    });
+    totalTokens += resp.totalTokens;
+
+    if (!resp.toolCalls || resp.toolCalls.length === 0) {
+      trace.push({ iteration, decision: 'final_answer', model: resp.model, tokens: resp.totalTokens, finishReason: resp.finishReason });
+      return {
+        isMock: false,
+        provider: resp.provider,
+        model: resp.model,
+        stopReason: 'COMPLETED',
+        iterations: iteration,
+        tokensUsed: totalTokens,
+        durationMs: Date.now() - startTime,
+        answer: resp.content,
+        trace,
+      };
+    }
+
+    messages.push({
+      role: 'assistant',
+      content: resp.content || null,
+      tool_calls: resp.toolCalls.map((tc) => ({
+        id: tc.id,
+        type: 'function',
+        function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
+      })),
+    });
+
+    for (const tc of resp.toolCalls) {
+      const signature = `${tc.name}::${JSON.stringify(tc.arguments)}`;
+      if (seenSignatures.has(signature)) {
+        throw new Error(`LOOP_DETECTED: Agent repeated identical tool call '${tc.name}'.`);
+      }
+      seenSignatures.add(signature);
+
+      if (!allowedNames.has(tc.name)) {
+        const denied = `Tool '${tc.name}' is not authorized for agent '${agent.name}'.`;
+        toolCalls.push({ id: uid(), executionId: exec.id, stepId: stepDef.id, toolName: tc.name, argumentsJson: JSON.stringify(tc.arguments), resultJson: null, status: 'ERROR', errorMessage: denied, durationMs: 0, iteration, createdAt: nowIso() });
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: `ERROR: ${denied}` });
+        trace.push({ iteration, decision: 'tool_denied', tool: tc.name, error: denied });
+        continue;
+      }
+
+      let toolRes = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        toolRes = await execTool(tc.name, tc.arguments, env);
+        if (toolRes.success) break;
+      }
+      toolCalls.push({
+        id: uid(),
+        executionId: exec.id,
+        stepId: stepDef.id,
+        toolName: tc.name,
+        argumentsJson: JSON.stringify(tc.arguments),
+        resultJson: toolRes.success ? JSON.stringify(toolRes.output) : null,
+        status: toolRes.success ? 'SUCCESS' : 'ERROR',
+        errorMessage: toolRes.error,
+        durationMs: toolRes.durationMs,
+        iteration,
+        createdAt: nowIso(),
+      });
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        content: truncate(toolRes.success ? JSON.stringify(toolRes.output) : `ERROR: ${toolRes.error}`, 6000),
+      });
+      trace.push({
+        iteration,
+        decision: 'tool_call',
+        tool: tc.name,
+        status: toolRes.success ? 'SUCCESS' : 'ERROR',
+        durationMs: toolRes.durationMs,
+        tokens: resp.totalTokens,
+      });
+    }
+  }
+
+  throw new Error(`MAX_STEPS_REACHED: Agent stopped after reaching maxSteps limit (${maxSteps}).`);
+}
+
+function validateAndParseReport(rawContent, ctx, provider, model) {
+  let jsonStr = String(rawContent || '').trim();
+  const fenced = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) jsonStr = fenced[1].trim();
+  const start = jsonStr.indexOf('{');
+  const end = jsonStr.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(jsonStr.slice(start, end + 1));
+      parsed.title ||= `Engineering Report: ${ctx.fullName || ctx.repoUrl || 'Repository'}`;
+      parsed.executiveSummary ||= String(rawContent).slice(0, 600);
+      parsed.generatedAt ||= nowIso();
+      parsed.provider ||= provider;
+      parsed.model ||= model;
+      parsed.dataSource ||= ctx.source || 'github_api';
+      return parsed;
+    } catch { /* fall through to text-preserving wrapper */ }
+  }
+  return {
+    title: `Engineering Report: ${ctx.fullName || ctx.repoUrl || 'Repository'}`,
+    executiveSummary: rawContent,
+    generatedAt: nowIso(),
+    provider,
+    model,
+    dataSource: ctx.source || 'github_api',
+    keyFindings: ['Model returned unstructured prose; full analysis preserved in executiveSummary.'],
+    recommendations: [],
+  };
+}
+
+export async function runWorkflow(state, wf, input, actor, env = {}) {
+  const llmCfg = resolveLlmConfig(env);
   const execId = uid();
   const startedAt = nowIso();
-  const tStart = Date.now();
   const exec = {
     id: execId,
     workflowId: wf.id,
@@ -450,11 +1071,13 @@ async function runWorkflow(wf, input, actor) {
     totalDurationMs: 0,
     cancelRequested: false,
     triggeredBy: actor,
-    llmProvider: 'mock-edge',
+    llmProvider: llmCfg.providerName,
+    llmModel: llmCfg.model,
+    mockExecution: llmCfg.isMock,
     startedAt,
     finishedAt: null,
   };
-  const execSteps = wf.steps.map((s, idx) => ({
+  const execSteps = (wf.steps || []).map((s, idx) => ({
     id: uid(),
     executionId: execId,
     stepId: s.id,
@@ -475,24 +1098,34 @@ async function runWorkflow(wf, input, actor) {
   state.executions.unshift(exec);
   state.steps[execId] = execSteps;
   state.toolCalls[execId] = [];
-  state.auditLogs.unshift({ id: uid(), actor, action: 'EXECUTION_STARTED', resourceType: 'WORKFLOW_EXECUTION', resourceId: execId, detailsJson: '{}', createdAt: nowIso() });
+  state.auditLogs.unshift({
+    id: uid(),
+    actor,
+    action: 'EXECUTION_STARTED',
+    resourceType: 'WORKFLOW_EXECUTION',
+    resourceId: execId,
+    detailsJson: JSON.stringify({ workflowName: wf.name, provider: llmCfg.providerName, model: llmCfg.model }),
+    createdAt: nowIso(),
+  });
 
-  await continueLoop(exec, wf, 0);
+  await continueLoop(state, exec, wf, 0, env);
   return exec;
 }
 
-async function continueLoop(exec, wf, startIdx) {
-  const state = getState();
+export async function continueLoop(state, exec, wf, startIdx, env = {}) {
   const execSteps = state.steps[exec.id];
   const toolCalls = state.toolCalls[exec.id];
   const input = JSON.parse(exec.inputJson || '{}');
   const stepOutputs = {};
   let lastOutput = {};
+  let usedMockAi = false;
+
   for (const es of execSteps) {
     if (es.status === 'COMPLETED' && es.outputJson) {
       const parsed = JSON.parse(es.outputJson);
       stepOutputs[es.stepId] = parsed;
       lastOutput = parsed;
+      if (parsed?.mockMode) usedMockAi = true;
     }
   }
 
@@ -526,79 +1159,195 @@ async function continueLoop(exec, wf, startIdx) {
     const st0 = Date.now();
     es.status = 'RUNNING';
     es.startedAt = nowIso();
-    es.attemptCount = 1;
-    const resolvedConfig = interpolateObj(def.config || {}, input, stepOutputs);
-    es.inputJson = JSON.stringify(resolvedConfig);
 
-    let out = {};
-    let tokens = 0;
+    const maxAttempts = 1 + Math.max(0, Math.min(3, Number(def.maxRetries || 0)));
+    let stepOut = null;
+    let stepTokens = 0;
+    let lastError = null;
+    let resolvedInputRecord = {};
 
-    if (def.type === 'TOOL_CALL') {
-      const res = await execTool(def.toolName, resolvedConfig);
-      toolCalls.push({ id: uid(), executionId: exec.id, stepId: def.id, toolName: def.toolName, argumentsJson: JSON.stringify(resolvedConfig), resultJson: res.success ? JSON.stringify(res.output) : null, status: res.success ? 'SUCCESS' : 'ERROR', errorMessage: res.error, durationMs: res.durationMs, iteration: 1, createdAt: nowIso() });
-      if (!res.success) {
-        es.status = 'FAILED';
-        es.errorMessage = res.error;
-        es.finishedAt = nowIso();
-        exec.status = 'FAILED';
-        exec.errorMessage = `Step '${def.name}' failed: ${res.error}`;
-        exec.finishedAt = nowIso();
-        exec.totalDurationMs = Date.now() - new Date(exec.startedAt).getTime();
-        return;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      es.attemptCount = attempt;
+      try {
+        if (def.type === 'TOOL_CALL') {
+          const resolvedConfig = interpolateObj(def.config || {}, input, stepOutputs);
+          resolvedInputRecord = { toolName: def.toolName, arguments: resolvedConfig };
+          const res = await execTool(def.toolName, resolvedConfig, env);
+          toolCalls.push({
+            id: uid(),
+            executionId: exec.id,
+            stepId: def.id,
+            toolName: def.toolName,
+            argumentsJson: JSON.stringify(resolvedConfig),
+            resultJson: res.success ? JSON.stringify(res.output) : null,
+            status: res.success ? 'SUCCESS' : 'ERROR',
+            errorMessage: res.error,
+            durationMs: res.durationMs,
+            iteration: attempt,
+            createdAt: nowIso(),
+          });
+          if (!res.success) throw new Error(res.error);
+          stepOut = res.output;
+        } else if (def.type === 'CONDITION') {
+          const resolvedExpr = interpolate(String(def.condition || ''), input, stepOutputs);
+          resolvedInputRecord = { condition: def.condition, evaluatedExpression: resolvedExpr };
+          const matched = evalCondition(def.condition, input, stepOutputs);
+          const target = matched ? def.nextStepOnTrue : def.nextStepOnFalse;
+          stepOut = { expression: def.condition, evaluated: resolvedExpr, matched, branch: matched ? 'true' : 'false', nextStep: target || 'next_sequential' };
+        } else if (def.type === 'LLM_PROMPT') {
+          const llmCfg = resolveLlmConfig(env);
+          if (llmCfg.mode === 'error') throw new Error(llmCfg.error);
+          const resolvedPrompt = interpolate(def.prompt || '', input, stepOutputs);
+          if (!resolvedPrompt.trim()) throw new Error('LLM_PROMPT step has an empty prompt.');
+          const contextSummary = buildStepContextSummary(stepOutputs);
+          resolvedInputRecord = {
+            provider: llmCfg.providerName,
+            model: llmCfg.model,
+            prompt: resolvedPrompt,
+            workflowInput: input,
+            contextStepIds: Object.keys(stepOutputs),
+          };
+          if (llmCfg.isMock) {
+            usedMockAi = true;
+            stepOut = {
+              mockMode: true,
+              provider: llmCfg.providerName,
+              model: llmCfg.model,
+              response: `[MOCK MODE — No real LLM API key configured]\n\nResolved prompt:\n${resolvedPrompt}\n\nConfigure LLM_API_KEY (and optional LLM_BASE_URL, LLM_MODEL) as Worker secrets to execute this prompt with a real LLM.`,
+              tokens: 0,
+            };
+          } else {
+            const resp = await callOpenAiCompatible({
+              config: llmCfg,
+              systemPrompt: 'You are AgentForge, a rigorous technical engineering assistant. Answer strictly based on provided inputs and retrieved step outputs.',
+              messages: [
+                {
+                  role: 'user',
+                  content: [resolvedPrompt, contextSummary ? `\n\nPREVIOUS STEP OUTPUTS:\n${contextSummary}` : ''].join(''),
+                },
+              ],
+              maxTokens: 2000,
+            });
+            stepTokens = resp.totalTokens;
+            exec.llmProvider = resp.provider;
+            exec.llmModel = resp.model;
+            stepOut = { mockMode: false, provider: resp.provider, model: resp.model, response: resp.content, tokens: resp.totalTokens };
+          }
+        } else if (def.type === 'AGENT_TASK') {
+          const agent = state.agents.find((a) => a.id === def.agentId) || state.agents[0];
+          const resolvedPrompt = interpolate(def.prompt || '', input, stepOutputs);
+          if (!resolvedPrompt.trim()) throw new Error('AGENT_TASK step has an empty prompt/objective.');
+          resolvedInputRecord = {
+            agentId: agent.id,
+            agentName: agent.name,
+            prompt: resolvedPrompt,
+            workflowInput: input,
+            contextStepIds: Object.keys(stepOutputs),
+            allowedTools: agent.allowedTools,
+            maxSteps: agent.maxSteps,
+            tokenBudget: agent.tokenBudget,
+          };
+          const runRes = await runAgentLoop({ exec, stepDef: def, agent, taskPrompt: resolvedPrompt, input, stepOutputs, env, toolCalls });
+          if (runRes.isMock) usedMockAi = true;
+          else {
+            exec.llmProvider = runRes.provider;
+            exec.llmModel = runRes.model;
+          }
+          stepTokens = runRes.tokensUsed;
+          stepOut = {
+            mockMode: runRes.isMock,
+            agentName: agent.name,
+            provider: runRes.provider,
+            model: runRes.model,
+            iterations: runRes.iterations,
+            stopReason: runRes.stopReason,
+            tokens: runRes.tokensUsed,
+            answer: runRes.answer,
+            trace: runRes.trace,
+          };
+        } else if (def.type === 'REPORT_GENERATOR') {
+          const llmCfg = resolveLlmConfig(env);
+          if (llmCfg.mode === 'error') throw new Error(llmCfg.error);
+          const resolvedPrompt = interpolate(def.prompt || 'Generate a validated structured JSON engineering report.', input, stepOutputs);
+          const contextSummary = buildStepContextSummary(stepOutputs);
+          const repoMeta = stepOutputs.fetch_metadata || stepOutputs.fetch_repo || {};
+          resolvedInputRecord = {
+            provider: llmCfg.providerName,
+            model: llmCfg.model,
+            prompt: resolvedPrompt,
+            contextStepIds: Object.keys(stepOutputs),
+          };
+          if (llmCfg.isMock) {
+            usedMockAi = true;
+            const report = {
+              title: `[MOCK MODE] Unanalyzed Report Placeholder: ${repoMeta.fullName || input.repo_url || input.repoUrl || 'Repository'}`,
+              generatedAt: nowIso(),
+              provider: 'mock-edge',
+              model: llmCfg.model,
+              dataSource: repoMeta.source || 'none',
+              executiveSummary: 'No real LLM API key (LLM_API_KEY) is configured on this Cloudflare Worker. Retrieved GitHub metadata and source files are preserved in the step timeline above, but NO AI code audit was generated.',
+              metrics: repoMeta.stars !== undefined ? { stars: repoMeta.stars, forks: repoMeta.forks || 0, openIssues: repoMeta.openIssues || 0, healthAssessment: 'Metadata retrieved — LLM analysis pending' } : undefined,
+              techStack: repoMeta.languages ? Object.keys(repoMeta.languages) : undefined,
+              keyFindings: ['Set LLM_API_KEY (and optional LLM_BASE_URL, LLM_MODEL) as Cloudflare Worker secrets and re-run this workflow to generate a real evidence-grounded engineering audit.'],
+              recommendations: ['Do not treat mock-mode executions as completed AI analysis.'],
+            };
+            exec.reportJson = JSON.stringify(report);
+            stepOut = { mockMode: true, validated: false, provider: 'mock-edge', report };
+          } else {
+            const resp = await callOpenAiCompatible({
+              config: llmCfg,
+              systemPrompt: 'You are a principal software architect. Return valid JSON ONLY with keys: title, executiveSummary, repository, metrics, techStack, keyFindings, recommendations, generatedAt. Every finding MUST reference actual filenames, classes, methods, or data present in the provided step outputs. Never invent findings.',
+              messages: [
+                {
+                  role: 'user',
+                  content: `${resolvedPrompt}\n\nRETRIEVED EVIDENCE:\n${contextSummary}`,
+                },
+              ],
+              maxTokens: 2500,
+            });
+            stepTokens = resp.totalTokens;
+            exec.llmProvider = resp.provider;
+            exec.llmModel = resp.model;
+            const report = validateAndParseReport(resp.content, { ...repoMeta, repoUrl: input.repo_url || input.repoUrl }, resp.provider, resp.model);
+            exec.reportJson = JSON.stringify(report);
+            stepOut = { mockMode: false, validated: true, provider: resp.provider, model: resp.model, report };
+          }
+        }
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err;
       }
-      out = res.output;
-    } else if (def.type === 'CONDITION') {
-      const matched = evalCondition(def.condition, input, stepOutputs);
-      const target = matched ? def.nextStepOnTrue : def.nextStepOnFalse;
-      out = { expression: def.condition, matched, branch: matched ? 'true' : 'false', nextStep: target || 'next_sequential' };
-    } else if (def.type === 'LLM_PROMPT') {
-      tokens = 88;
-      out = { provider: 'mock-edge', model: 'agentforge-mock-v1', response: `Synthesized findings for ${stepOutputs.fetch_repo?.fullName || 'target'} via Cloudflare Free-Tier Edge Demo.`, tokens };
-    } else if (def.type === 'AGENT_TASK') {
-      tokens = 112;
-      out = { provider: 'mock-edge', iterations: 1, stopReason: 'COMPLETED', answer: `Bounded agent inspected ${stepOutputs.fetch_repo?.fullName || 'input'} within step and token limits.`, tokens };
-    } else if (def.type === 'REPORT_GENERATOR') {
-      tokens = 390;
-      const meta = stepOutputs.fetch_repo || {};
-      const stars = Number(meta.stars || 0);
-      const issues = Number(meta.openIssues || 0);
-      const ratio = issues / Math.max(1, stars);
-      const report = {
-        title: `Repository Research Report: ${meta.fullName || input.repoUrl || 'Repository'}`,
-        generatedAt: nowIso(),
-        provider: 'mock-edge',
-        dataSource: meta.source || 'github_api',
-        repository: { fullName: meta.fullName, url: meta.htmlUrl, description: meta.description, defaultBranch: meta.defaultBranch, license: meta.license, primaryLanguage: meta.primaryLanguage },
-        metrics: { stars, forks: Number(meta.forks || 0), openIssues: issues, healthAssessment: ratio < 0.03 ? 'Healthy (low issue-to-star ratio)' : ratio < 0.1 ? 'Active (moderate backlog)' : 'High issue volume — triage recommended' },
-        executiveSummary: `${meta.fullName || 'Target repository'} is an active ${meta.primaryLanguage || 'software'} project (${meta.license || 'Unspecified'} license) with ${stars.toLocaleString()} stars and ${issues.toLocaleString()} open issues. Generated on Cloudflare Workers Free Tier.`,
-        techStack: meta.languages ? Object.keys(meta.languages) : [meta.primaryLanguage || 'Unknown'],
-        keyFindings: [
-          `Primary language: ${meta.primaryLanguage || 'Unknown'} on branch '${meta.defaultBranch || 'main'}'.`,
-          `Community adoption: ${stars} stars and ${meta.forks || 0} forks.`,
-          `Backlog: ${issues} open issues.`,
-          `License: ${meta.license || 'Unspecified'}.`,
-        ],
-        recommendations: [
-          'Pin release tags or commit SHAs in production dependencies.',
-          'Review recent security advisories and open bug issues.',
-          'Attach BACKEND_ORIGIN to connect this UI to the Java 21 Spring Boot + PostgreSQL backend.',
-        ],
-      };
-      exec.reportJson = JSON.stringify(report);
-      out = { validated: true, provider: 'mock-edge', report };
     }
 
+    es.inputJson = JSON.stringify(resolvedInputRecord);
     es.durationMs = Date.now() - st0;
-    es.tokensUsed = tokens;
-    es.status = 'COMPLETED';
-    es.outputJson = JSON.stringify(out);
+    es.tokensUsed = stepTokens;
     es.finishedAt = nowIso();
-    exec.totalTokens += tokens;
-    stepOutputs[def.id] = out;
-    lastOutput = out;
+    exec.totalTokens += stepTokens;
+
+    if (lastError) {
+      const msg = String(lastError.message || lastError);
+      es.status = 'FAILED';
+      es.errorMessage = msg;
+      for (let k = i + 1; k < execSteps.length; k++) {
+        if (execSteps[k].status === 'PENDING') execSteps[k].status = 'SKIPPED';
+      }
+      exec.status = 'FAILED';
+      exec.errorMessage = `Step '${def.name}' failed: ${msg}`;
+      exec.finishedAt = nowIso();
+      exec.totalDurationMs = Date.now() - new Date(exec.startedAt).getTime();
+      state.auditLogs.unshift({ id: uid(), actor: 'engine', action: 'EXECUTION_FAILED', resourceType: 'WORKFLOW_EXECUTION', resourceId: exec.id, detailsJson: JSON.stringify({ error: msg }), createdAt: nowIso() });
+      return;
+    }
+
+    es.status = 'COMPLETED';
+    es.outputJson = JSON.stringify(stepOut);
+    stepOutputs[def.id] = stepOut;
+    lastOutput = stepOut;
 
     if (def.type === 'CONDITION') {
-      const targetId = out.matched ? def.nextStepOnTrue : def.nextStepOnFalse;
+      const targetId = stepOut.matched ? def.nextStepOnTrue : def.nextStepOnFalse;
       if (targetId === 'END') {
         for (let k = i + 1; k < execSteps.length; k++) if (execSteps[k].status === 'PENDING') execSteps[k].status = 'SKIPPED';
         break;
@@ -611,20 +1360,29 @@ async function continueLoop(exec, wf, startIdx) {
     }
   }
 
-  exec.status = 'COMPLETED';
+  exec.mockExecution = usedMockAi;
+  exec.status = usedMockAi ? 'COMPLETED_MOCK' : 'COMPLETED';
   exec.outputJson = JSON.stringify(lastOutput);
   exec.finishedAt = nowIso();
   exec.totalDurationMs = Date.now() - new Date(exec.startedAt).getTime();
-  state.auditLogs.unshift({ id: uid(), actor: 'engine', action: 'EXECUTION_COMPLETED', resourceType: 'WORKFLOW_EXECUTION', resourceId: exec.id, detailsJson: '{}', createdAt: nowIso() });
+  state.auditLogs.unshift({
+    id: uid(),
+    actor: 'engine',
+    action: usedMockAi ? 'EXECUTION_COMPLETED_MOCK' : 'EXECUTION_COMPLETED',
+    resourceType: 'WORKFLOW_EXECUTION',
+    resourceId: exec.id,
+    detailsJson: JSON.stringify({ durationMs: exec.totalDurationMs, totalTokens: exec.totalTokens, provider: exec.llmProvider }),
+    createdAt: nowIso(),
+  });
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env = {}) {
     const url = new URL(request.url);
 
-    // Optional transparent proxy to the real Java 21 Spring Boot backend
+    // Optional transparent proxy to the real Java 21 Spring Boot + PostgreSQL backend
     if (url.pathname.startsWith('/api/') && env.BACKEND_ORIGIN) {
-      const target = `${env.BACKEND_ORIGIN.replace(/\/+$/, '')}${url.pathname}${url.search}`;
+      const target = `${String(env.BACKEND_ORIGIN).replace(/\/+$/, '')}${url.pathname}${url.search}`;
       return fetch(new Request(target, request));
     }
 
@@ -635,6 +1393,7 @@ export default {
     const path = url.pathname.slice('/api/v1'.length);
     const method = request.method;
     const state = getState();
+    const llmCfg = resolveLlmConfig(env);
 
     try {
       // Auth
@@ -642,12 +1401,12 @@ export default {
         const body = await request.json();
         const user = { id: 'edge-admin', email: body.email || 'admin@agentforge.local', displayName: 'Admin Engineer', role: 'ADMIN' };
         state.auditLogs.unshift({ id: uid(), actor: user.email, action: 'LOGIN', resourceType: 'USER', resourceId: user.id, detailsJson: '{}', createdAt: nowIso() });
-        return json({ token: 'edge-demo-token', user });
+        return json({ token: 'edge-session-token', user });
       }
       if (path === '/auth/register' && method === 'POST') {
         const body = await request.json();
         const user = { id: uid(), email: body.email, displayName: body.displayName || 'Operator', role: 'OPERATOR' };
-        return json({ token: 'edge-demo-token', user });
+        return json({ token: 'edge-session-token', user });
       }
       if (path === '/auth/me') {
         return json({ id: 'edge-admin', email: 'admin@agentforge.local', displayName: 'Admin Engineer', role: 'ADMIN' });
@@ -655,7 +1414,7 @@ export default {
 
       // Overview
       if (path === '/overview') {
-        const completed = state.executions.filter((e) => e.status === 'COMPLETED').length;
+        const completed = state.executions.filter((e) => e.status === 'COMPLETED' || e.status === 'COMPLETED_MOCK').length;
         const failed = state.executions.filter((e) => e.status === 'FAILED').length;
         const running = state.executions.filter((e) => e.status === 'RUNNING').length;
         const totalTokens = state.executions.reduce((s, e) => s + (e.totalTokens || 0), 0);
@@ -671,9 +1430,11 @@ export default {
           pendingApprovals: state.approvals.filter((a) => a.status === 'PENDING').length,
           totalTokensUsed: totalTokens,
           avgDurationMs: avgDur,
-          activeLlmProvider: 'mock-edge',
-          activeLlmModel: 'agentforge-cf-free-v1',
-          demoWorkflowId: state.workflows.find((w) => w.demo)?.id || null,
+          activeLlmProvider: llmCfg.providerName,
+          activeLlmModel: llmCfg.model,
+          mockMode: llmCfg.isMock,
+          llmError: llmCfg.error || null,
+          demoWorkflowId: state.workflows.find((w) => w.demo)?.id || state.workflows[0]?.id || null,
           recentExecutions: state.executions.slice(0, 8),
         });
       }
@@ -684,6 +1445,7 @@ export default {
         const body = await request.json();
         const wf = { ...body, id: uid(), version: 1, demo: false, createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
         state.workflows.unshift(wf);
+        state.auditLogs.unshift({ id: uid(), actor: 'admin@agentforge.local', action: 'WORKFLOW_CREATED', resourceType: 'WORKFLOW', resourceId: wf.id, detailsJson: JSON.stringify({ name: wf.name }), createdAt: nowIso() });
         return json(wf);
       }
       const wfMatch = path.match(/^\/workflows\/([^/]+)(\/duplicate|\/run)?$/);
@@ -695,6 +1457,7 @@ export default {
         if (!sub && method === 'PUT') {
           const body = await request.json();
           Object.assign(wf, body, { version: wf.version + 1, updatedAt: nowIso() });
+          state.auditLogs.unshift({ id: uid(), actor: 'admin@agentforge.local', action: 'WORKFLOW_UPDATED', resourceType: 'WORKFLOW', resourceId: wf.id, detailsJson: JSON.stringify({ name: wf.name }), createdAt: nowIso() });
           return json(wf);
         }
         if (!sub && method === 'DELETE') {
@@ -709,7 +1472,7 @@ export default {
         if (sub === '/run' && method === 'POST') {
           const body = await request.json().catch(() => ({}));
           const input = body.input && Object.keys(body.input).length ? body.input : (wf.defaultInput || {});
-          const exec = await runWorkflow(wf, input, 'admin@agentforge.local');
+          const exec = await runWorkflow(state, wf, input, 'admin@agentforge.local', env);
           return json(exec);
         }
       }
@@ -748,7 +1511,7 @@ export default {
         }
         if (sub === '/execute' && method === 'POST') {
           const args = await request.json().catch(() => ({}));
-          return json(await execTool(name, args));
+          return json(await execTool(name, args, env));
         }
       }
 
@@ -782,7 +1545,7 @@ export default {
         if (sub === '/rerun' && method === 'POST') {
           const wf = state.workflows.find((w) => w.id === exec.workflowId);
           if (!wf) return json({ message: 'Original workflow missing' }, 404);
-          return json(await runWorkflow(wf, JSON.parse(exec.inputJson || '{}'), 'admin@agentforge.local'));
+          return json(await runWorkflow(state, wf, JSON.parse(exec.inputJson || '{}'), 'admin@agentforge.local', env));
         }
       }
 
@@ -810,32 +1573,34 @@ export default {
           } else {
             if (es) { es.status = 'COMPLETED'; es.outputJson = JSON.stringify({ approved: true }); es.finishedAt = nowIso(); }
             state.auditLogs.unshift({ id: uid(), actor: 'admin@agentforge.local', action: 'APPROVAL_GRANTED', resourceType: 'WORKFLOW_EXECUTION', resourceId: exec.id, detailsJson: '{}', createdAt: nowIso() });
-            await continueLoop(exec, wf, exec.currentStepIndex + 1);
+            await continueLoop(state, exec, wf, exec.currentStepIndex + 1, env);
           }
         }
         return json({ approval: a, execution: exec });
       }
 
-      // Settings
+      // Settings (never exposes secret values)
       if (path === '/settings') {
         return json({
           llm: {
-            configuredMode: env.BACKEND_ORIGIN ? 'proxied' : 'cloudflare-edge-demo',
-            activeProvider: env.BACKEND_ORIGIN ? 'backend' : 'mock-edge',
-            activeModel: 'agentforge-cf-free-v1',
-            apiKeyConfigured: false,
-            baseUrl: env.BACKEND_ORIGIN || 'Cloudflare Workers Free Tier (set BACKEND_ORIGIN to connect Spring Boot)',
-            timeoutSeconds: 30,
+            configuredMode: llmCfg.configuredMode,
+            activeProvider: llmCfg.providerName,
+            activeModel: llmCfg.model,
+            apiKeyConfigured: llmCfg.hasApiKey,
+            mockMode: llmCfg.isMock,
+            baseUrl: llmCfg.baseUrl,
+            timeoutSeconds: llmCfg.timeoutSeconds,
+            error: llmCfg.error || null,
           },
           security: {
             allowedHttpDomains: SAFE_DOMAINS,
             ssrfProtection: true,
             shellExecutionPermitted: false,
             arbitraryCodeExecutionPermitted: false,
-            githubTokenConfigured: false,
-            githubMockFallbackEnabled: true,
+            githubTokenConfigured: Boolean(env.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim()),
+            githubMockFallbackEnabled: false,
           },
-          executionDefaults: { defaultMaxSteps: 8, defaultMaxDurationSeconds: 120, defaultTokenBudget: 8000 },
+          executionDefaults: { defaultMaxSteps: 8, defaultMaxDurationSeconds: 90, defaultTokenBudget: 16000 },
         });
       }
       if (path === '/settings/audit-logs') {

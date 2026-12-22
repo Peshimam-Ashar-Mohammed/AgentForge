@@ -41,7 +41,8 @@ public class OverviewController {
     @GetMapping
     public Map<String, Object> getOverview() {
         List<WorkflowExecution> allExecs = executionRepository.findAllByOrderByStartedAtDesc();
-        long completed = allExecs.stream().filter(e -> e.getStatus() == Enums.ExecutionStatus.COMPLETED).count();
+        long completed = allExecs.stream().filter(e -> e.getStatus() == Enums.ExecutionStatus.COMPLETED
+                || e.getStatus() == Enums.ExecutionStatus.COMPLETED_MOCK).count();
         long failed = allExecs.stream().filter(e -> e.getStatus() == Enums.ExecutionStatus.FAILED).count();
         long running = allExecs.stream().filter(e -> e.getStatus() == Enums.ExecutionStatus.RUNNING).count();
         long totalTokens = allExecs.stream().mapToLong(WorkflowExecution::getTotalTokens).sum();
@@ -61,11 +62,20 @@ public class OverviewController {
         result.put("pendingApprovals", approvalRepository.countByStatus(Enums.ApprovalStatus.PENDING));
         result.put("totalTokensUsed", totalTokens);
         result.put("avgDurationMs", Math.round(avgDurationMs));
-        result.put("activeLlmProvider", llmProviderRouter.resolve().name());
-        result.put("activeLlmModel", llmProviderRouter.resolve().activeModel());
+        result.put("activeLlmProvider", activeProviderName());
+        result.put("activeLlmModel", activeProviderModel());
+        result.put("mockMode", llmProviderRouter.isMockActive());
         result.put("demoWorkflowId", workflowRepository.findFirstByDemoTrueOrderByCreatedAtAsc()
                 .map(w -> w.getId()).orElse(null));
         result.put("recentExecutions", allExecs.stream().limit(8).toList());
         return result;
+    }
+
+    private String activeProviderName() {
+        try { return llmProviderRouter.resolve().name(); } catch (Exception e) { return "misconfigured"; }
+    }
+
+    private String activeProviderModel() {
+        try { return llmProviderRouter.resolve().activeModel(); } catch (Exception e) { return e.getMessage(); }
     }
 }

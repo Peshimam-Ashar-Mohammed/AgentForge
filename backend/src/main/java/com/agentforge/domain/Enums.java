@@ -16,7 +16,7 @@ public final class Enums {
     }
 
     public enum ExecutionStatus {
-        PENDING, RUNNING, AWAITING_APPROVAL, COMPLETED, FAILED, CANCELLED
+        PENDING, RUNNING, AWAITING_APPROVAL, COMPLETED, COMPLETED_MOCK, FAILED, CANCELLED
     }
 
     public enum StepStatus {

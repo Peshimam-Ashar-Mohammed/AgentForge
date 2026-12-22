@@ -47,7 +47,7 @@ class WorkflowExecutionIntegrationTest {
                 false
         );
 
-        assertEquals(Enums.ExecutionStatus.COMPLETED, exec.getStatus(), "Error: " + exec.getErrorMessage());
+        assertEquals(Enums.ExecutionStatus.COMPLETED_MOCK, exec.getStatus(), "Mock runs must be marked COMPLETED_MOCK. Error: " + exec.getErrorMessage());
         assertNotNull(exec.getReportJson(), "Structured report JSON must be persisted");
         assertTrue(exec.getReportJson().contains("spring-projects/spring-boot"));
         assertTrue(exec.getTotalTokens() > 0);
@@ -56,8 +56,42 @@ class WorkflowExecutionIntegrationTest {
         assertEquals(6, steps.size());
         assertTrue(steps.stream().allMatch(s -> s.getStatus() == Enums.StepStatus.COMPLETED));
 
+        // Ensure AGENT_TASK and LLM_PROMPT persisted real resolved prompts in inputJson (never {})
+        ExecutionStep agentStep = steps.get(2);
+        assertNotNull(agentStep.getInputJson());
+        assertTrue(agentStep.getInputJson().contains("prompt"));
+        assertFalse(agentStep.getInputJson().equals("{}"));
+
         List<ToolCallRecord> calls = toolCallRepository.findByExecutionIdOrderByCreatedAtAsc(exec.getId());
         assertTrue(calls.size() >= 3);
+    }
+
+    @Test
+    void filzaAuditWorkflowIsSeededWithRealGitHubTools() {
+        Workflow filza = workflowRepository.findAll().stream()
+                .filter(w -> w.getName().contains("Filza Interpreter"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Filza Interpreter audit workflow must be seeded"));
+        assertTrue(filza.getStepsJson().contains("github_tree"));
+        assertTrue(filza.getStepsJson().contains("github_file"));
+        assertTrue(filza.getStepsJson().contains("Interpreter.java"));
+        assertTrue(filza.getStepsJson().contains("Main.java"));
+        assertTrue(filza.getStepsJson().contains("Value.java"));
+        assertTrue(filza.getStepsJson().contains("ReadMe.txt"));
+        assertTrue(filza.getStepsJson().contains("First.flz"));
+    }
+
+    @Test
+    void explicitOpenAiProviderWithoutKeyRefusesSilentMockFallback() {
+        com.agentforge.config.AppProperties props = new com.agentforge.config.AppProperties();
+        props.getLlm().setProvider("openai");
+        props.getLlm().setApiKey("");
+        var router = new com.agentforge.llm.LlmProviderRouter(
+                props,
+                new com.agentforge.llm.MockLlmProvider(objectMapper),
+                new com.agentforge.llm.OpenAiCompatibleLlmProvider(props, objectMapper)
+        );
+        assertThrows(IllegalStateException.class, router::resolve);
     }
 
     @Test

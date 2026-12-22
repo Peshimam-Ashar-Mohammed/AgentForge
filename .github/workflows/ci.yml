@@ -40,3 +40,13 @@ jobs:
         run: npm test
       - name: Build production bundle
         run: npm run build
+
+  cloudflare-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Worker unit tests
+        run: node --test cloudflare/worker.test.mjs

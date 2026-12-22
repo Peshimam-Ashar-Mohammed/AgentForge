@@ -67,11 +67,11 @@ public class DataSeeder implements CommandLineRunner {
             a.setDescription("Researches public GitHub repositories, analyzes metadata, and prepares concise engineering briefs.");
             a.setSystemPrompt("You are a senior software architect evaluating open-source repositories. Use registered tools to gather factual metadata before summarizing.");
             a.setModelName("auto");
-            a.setMaxSteps(6);
+            a.setMaxSteps(8);
             a.setMaxDurationSeconds(90);
             a.setMaxRetries(2);
-            a.setTokenBudget(6000);
-            a.setAllowedToolsJson("[\"github_repo\",\"text_json\",\"datetime\",\"workflow_log\"]");
+            a.setTokenBudget(16000);
+            a.setAllowedToolsJson("[\"github_repo\",\"github_tree\",\"github_file\",\"github_commits\",\"text_json\",\"datetime\",\"workflow_log\"]");
             a.setCreatedBy("system");
             return agentRepository.save(a);
         });
@@ -104,6 +104,12 @@ public class DataSeeder implements CommandLineRunner {
                 .anyMatch(w -> w.getName().contains("Conditional Triage"));
         if (!hasBranchDemo) {
             seedConditionalBranchingWorkflow();
+        }
+
+        boolean hasFilzaAudit = workflowRepository.findAll().stream()
+                .anyMatch(w -> w.getName().contains("Filza Interpreter"));
+        if (!hasFilzaAudit) {
+            seedFilzaAuditWorkflow(analyst.getId());
         }
     }
 
@@ -334,6 +340,53 @@ public class DataSeeder implements CommandLineRunner {
         wf.setTriggerConfigJson("{}");
         wf.setStepsJson(objectMapper.writeValueAsString(steps));
         wf.setDefaultInputJson("{\"repo\":\"spring-projects/spring-boot\",\"stars\":12480}");
+        wf.setStatus(Enums.WorkflowStatus.ACTIVE);
+        wf.setDemo(false);
+        wf.setCreatedBy("system");
+        workflowRepository.save(wf);
+    }
+
+    private void seedFilzaAuditWorkflow(String analystAgentId) throws Exception {
+        List<WorkflowStepDef> steps = List.of(
+                new WorkflowStepDef("fetch_metadata", "Fetch Repository Metadata", Enums.StepType.TOOL_CALL, "github_repo", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "includeReadme", true, "includeLanguages", true), 1, false,
+                        "Retrieves metadata, stars, branch, and languages via the official GitHub REST API."),
+                new WorkflowStepDef("fetch_tree", "Fetch Repository File Tree", Enums.StepType.TOOL_CALL, "github_tree", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "maxEntries", 100, "includeBlobsOnly", true), 1, false,
+                        "Lists actual repository files via GitHub Git Trees API."),
+                new WorkflowStepDef("read_interpreter", "Read Interpreter.java", Enums.StepType.TOOL_CALL, "github_file", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "path", "Interpreter.java", "maxBytes", 30000), 1, false,
+                        "Reads actual Interpreter.java source code."),
+                new WorkflowStepDef("read_main", "Read Main.java", Enums.StepType.TOOL_CALL, "github_file", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "path", "Main.java", "maxBytes", 15000), 1, false,
+                        "Reads actual Main.java entrypoint."),
+                new WorkflowStepDef("read_value", "Read Value.java", Enums.StepType.TOOL_CALL, "github_file", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "path", "Value.java", "maxBytes", 15000), 1, false,
+                        "Reads actual Value.java runtime value representation."),
+                new WorkflowStepDef("read_readme", "Read ReadMe.txt", Enums.StepType.TOOL_CALL, "github_file", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "path", "ReadMe.txt", "maxBytes", 12000), 1, false,
+                        "Reads repository documentation."),
+                new WorkflowStepDef("read_sample", "Read Sample Script (First.flz)", Enums.StepType.TOOL_CALL, "github_file", null, null,
+                        Map.of("repoUrl", "{{input.repo_url}}", "path", "First.flz", "maxBytes", 8000), 1, false,
+                        "Reads sample Filza source file."),
+                new WorkflowStepDef("agent_audit", "Agent Deep Code Review", Enums.StepType.AGENT_TASK, null, analystAgentId,
+                        "Perform a deep engineering review of {{steps.fetch_metadata.output.fullName}} ({{input.repo_url}}). Examine language design, interpreter architecture, runtime values (Value.java), parsing and evaluation (Interpreter.java, Main.java), sample script (First.flz), documentation (ReadMe.txt), error handling, maintainability, testing gaps, and improvement opportunities. Reference actual filenames and methods only.",
+                        Map.of(), 1, false, "Bounded tool-assisted agent analysis grounded in actual retrieved source code."),
+                new WorkflowStepDef("generate_report", "Generate Structured Engineering Audit Report", Enums.StepType.REPORT_GENERATOR, null, null,
+                        "Using ONLY retrieved source code and agent analysis for {{steps.fetch_metadata.output.fullName}}, produce a structured JSON audit report with title, executiveSummary, repository, metrics, techStack, keyFindings, recommendations, and generatedAt.",
+                        Map.of(), 1, false, "Generates and validates the final engineering audit report."),
+                new WorkflowStepDef("audit_log", "Log Audit Completion", Enums.StepType.TOOL_CALL, "workflow_log", null, null,
+                        Map.of("level", "INFO", "tag", "filza-audit", "message", "Completed audit for {{steps.fetch_metadata.output.fullName}}"), 0, false,
+                        "Records structured completion log.")
+        );
+
+        Workflow wf = new Workflow();
+        wf.setName("Filza Interpreter — Deep Engineering Audit");
+        wf.setDescription("Retrieves real repository metadata, file tree, Interpreter.java, Main.java, Value.java, ReadMe.txt, and First.flz from GitHub, then executes a real LLM engineering audit grounded in the source code.");
+        wf.setTriggerType(Enums.TriggerType.MANUAL);
+        wf.setTriggerConfigJson("{}");
+        wf.setStepsJson(objectMapper.writeValueAsString(steps));
+        wf.setDefaultInputJson("{\"repo_url\":\"https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter\"}");
         wf.setStatus(Enums.WorkflowStatus.ACTIVE);
         wf.setDemo(false);
         wf.setCreatedBy("system");

@@ -35,6 +35,11 @@ describe('AgentForge UI Components', () => {
     expect(screen.getByText('AWAITING APPROVAL')).toBeInTheDocument();
   });
 
+  it('renders COMPLETED_MOCK distinctly as MOCK RUN', () => {
+    render(<StatusBadge status="COMPLETED_MOCK" />);
+    expect(screen.getByText('MOCK RUN')).toBeInTheDocument();
+  });
+
   it('renders OverviewPage metrics and pending approval banner', () => {
     const sample: OverviewData = {
       workflowCount: 3,

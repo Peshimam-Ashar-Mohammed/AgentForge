@@ -45,7 +45,7 @@ agentforge:
   github:
     api-base-url: ${AGENTFORGE_GITHUB_API_URL:https://api.github.com}
     token: ${GITHUB_TOKEN:}
-    allow-mock-fallback: ${AGENTFORGE_GITHUB_ALLOW_MOCK_FALLBACK:true}
+    allow-mock-fallback: ${AGENTFORGE_GITHUB_ALLOW_MOCK_FALLBACK:false}
   security:
     allowed-http-domains: ${AGENTFORGE_ALLOWED_HTTP_DOMAINS:api.github.com,raw.githubusercontent.com,httpbin.org,jsonplaceholder.typicode.com}
     seed-demo-admin: ${AGENTFORGE_SEED_DEMO_ADMIN:true}

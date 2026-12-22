@@ -31,11 +31,20 @@ public class SettingsController {
 
     @GetMapping
     public Map<String, Object> getSettings() {
-        var resolved = llmProviderRouter.resolve();
         Map<String, Object> llm = new LinkedHashMap<>();
         llm.put("configuredMode", properties.getLlm().getProvider());
-        llm.put("activeProvider", resolved.name());
-        llm.put("activeModel", resolved.activeModel());
+        try {
+            var resolved = llmProviderRouter.resolve();
+            llm.put("activeProvider", resolved.name());
+            llm.put("activeModel", resolved.activeModel());
+            llm.put("mockMode", "mock".equalsIgnoreCase(resolved.name()));
+            llm.put("error", null);
+        } catch (Exception e) {
+            llm.put("activeProvider", "misconfigured");
+            llm.put("activeModel", "");
+            llm.put("mockMode", false);
+            llm.put("error", e.getMessage());
+        }
         llm.put("apiKeyConfigured", properties.getLlm().hasApiKey());
         llm.put("baseUrl", properties.getLlm().getBaseUrl());
         llm.put("timeoutSeconds", properties.getLlm().getTimeoutSeconds());

@@ -141,9 +141,11 @@ export default function App() {
     if (!overview?.demoWorkflowId) return;
     setRunningDemo(true);
     try {
-      await handleRunWorkflow(overview.demoWorkflowId, {
-        repoUrl: 'https://github.com/spring-projects/spring-boot',
-      });
+      const demoWf = workflows.find((w) => w.id === overview.demoWorkflowId);
+      const input = demoWf?.defaultInput && Object.keys(demoWf.defaultInput).length
+        ? demoWf.defaultInput
+        : { repo_url: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter' };
+      await handleRunWorkflow(overview.demoWorkflowId, input);
     } finally {
       setRunningDemo(false);
     }

@@ -44,6 +44,22 @@ export const SettingsPage: React.FC<{
             <dt className="text-zinc-500">Timeout</dt>
             <dd className="font-mono">{settings.llm.timeoutSeconds}s</dd>
           </dl>
+          {settings.llm.error && (
+            <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono">
+              {settings.llm.error}
+            </div>
+          )}
+          {!settings.llm.apiKeyConfigured && (
+            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 text-[11px] text-zinc-500 space-y-1">
+              <div className="font-medium text-zinc-700 dark:text-zinc-300">Enable a real OpenAI-compatible LLM (server-side secrets only):</div>
+              <pre className="code-block text-[10px] p-2">
+{`# Cloudflare Workers:
+npx wrangler secret put LLM_API_KEY
+npx wrangler secret put LLM_BASE_URL   # e.g. https://api.groq.com/openai/v1
+npx wrangler secret put LLM_MODEL      # e.g. llama-3.3-70b-versatile`}
+              </pre>
+            </div>
+          )}
         </div>
 
         <div className="panel p-4 space-y-3">

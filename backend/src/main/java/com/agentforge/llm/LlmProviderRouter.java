@@ -26,8 +26,23 @@ public class LlmProviderRouter {
 
         return switch (configured) {
             case "mock" -> mockProvider;
-            case "openai", "openai-compatible" -> openAiProvider.isAvailable() ? openAiProvider : mockProvider;
+            case "openai", "openai-compatible" -> {
+                if (!openAiProvider.isAvailable()) {
+                    throw new IllegalStateException(
+                            "AGENTFORGE_LLM_PROVIDER is set to '" + configured
+                                    + "', but AGENTFORGE_LLM_API_KEY is not configured. Refusing to silently fall back to mock.");
+                }
+                yield openAiProvider;
+            }
             default -> openAiProvider.isAvailable() ? openAiProvider : mockProvider;
         };
+    }
+
+    public boolean isMockActive() {
+        try {
+            return "mock".equalsIgnoreCase(resolve().name());
+        } catch (IllegalStateException e) {
+            return false;
+        }
     }
 }

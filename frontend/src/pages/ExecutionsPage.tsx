@@ -160,6 +160,7 @@ export const ExecutionsPage: React.FC<{
         >
           <option value="">All statuses</option>
           <option value="COMPLETED">Completed</option>
+          <option value="COMPLETED_MOCK">Mock Run</option>
           <option value="AWAITING_APPROVAL">Awaiting Approval</option>
           <option value="RUNNING">Running</option>
           <option value="FAILED">Failed</option>
@@ -218,6 +219,7 @@ export const ExecutionsPage: React.FC<{
                       <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-zinc-500">
                         <span>ID: {detail.execution.id.slice(0, 8)}</span>
                         <span>Provider: {detail.execution.llmProvider || '-'}</span>
+                        {detail.execution.llmModel && <span>Model: {detail.execution.llmModel}</span>}
                         <span>Duration: {detail.execution.totalDurationMs} ms</span>
                         <span>Tokens: {detail.execution.totalTokens}</span>
                         <span>By: {detail.execution.triggeredBy}</span>
@@ -244,6 +246,11 @@ export const ExecutionsPage: React.FC<{
                       )}
                     </div>
                   </div>
+                  {detail.execution.status === 'COMPLETED_MOCK' && (
+                    <div className="mt-3 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                      <strong>Mock Execution:</strong> Tool steps executed against real APIs, but AI steps used the mock provider because no real <code className="font-mono">LLM_API_KEY</code> was configured. Configure a real OpenAI-compatible provider secret and click <strong>Re-run</strong> for genuine analysis.
+                    </div>
+                  )}
                   {detail.execution.errorMessage && (
                     <div className="mt-3 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono">
                       {detail.execution.errorMessage}
@@ -465,27 +472,39 @@ export const ExecutionsPage: React.FC<{
                         Tool Call Audit ({detail.toolCalls.length})
                       </h4>
                     </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs">
-                        <thead className="bg-zinc-50 dark:bg-zinc-900/80 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500">
-                          <tr>
-                            <th className="text-left font-medium px-4 py-2">Tool</th>
-                            <th className="text-left font-medium px-4 py-2">Step</th>
-                            <th className="text-left font-medium px-4 py-2">Status</th>
-                            <th className="text-right font-medium px-4 py-2">Duration</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                          {detail.toolCalls.map((tc) => (
-                            <tr key={tc.id}>
-                              <td className="px-4 py-2 font-mono text-zinc-900 dark:text-zinc-100">{tc.toolName}</td>
-                              <td className="px-4 py-2 font-mono text-zinc-500">{tc.stepId}</td>
-                              <td className="px-4 py-2"><StatusBadge status={tc.status} /></td>
-                              <td className="px-4 py-2 font-mono text-right text-zinc-500">{tc.durationMs} ms</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                    <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                      {detail.toolCalls.map((tc) => (
+                        <details key={tc.id} className="group">
+                          <summary className="px-4 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span className="font-mono text-zinc-900 dark:text-zinc-100">{tc.toolName}</span>
+                              <span className="font-mono text-zinc-500">{tc.stepId}</span>
+                              <span className="font-mono text-[10px] text-zinc-400">iter {tc.iteration}</span>
+                            </div>
+                            <div className="flex items-center gap-3 shrink-0">
+                              <StatusBadge status={tc.status} />
+                              <span className="font-mono text-zinc-500">{tc.durationMs} ms</span>
+                            </div>
+                          </summary>
+                          <div className="px-4 pb-3 pt-1 bg-zinc-50/60 dark:bg-zinc-950/60 space-y-2">
+                            {tc.errorMessage && (
+                              <div className="text-xs font-mono text-red-600 dark:text-red-400">{tc.errorMessage}</div>
+                            )}
+                            {tc.argumentsJson && (
+                              <div>
+                                <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Arguments</div>
+                                <pre className="code-block max-h-36">{pretty(tc.argumentsJson)}</pre>
+                              </div>
+                            )}
+                            {tc.resultJson && (
+                              <div>
+                                <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Result</div>
+                                <pre className="code-block max-h-56">{pretty(tc.resultJson)}</pre>
+                              </div>
+                            )}
+                          </div>
+                        </details>
+                      ))}
                     </div>
                   </div>
                 )}

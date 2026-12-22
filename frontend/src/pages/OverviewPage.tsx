@@ -64,6 +64,20 @@ export const OverviewPage: React.FC<{
         </div>
       </div>
 
+      {(data.mockMode || data.activeLlmProvider.startsWith('mock')) && (
+        <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+            <span>
+              <strong>Mock LLM Mode:</strong> No real LLM API key (<code className="font-mono">LLM_API_KEY</code>) is configured. GitHub &amp; utility tools run live, but AI reasoning steps return explicit <code className="font-mono">MOCK RUN</code> placeholders until a real provider secret is set.
+            </span>
+          </div>
+          <button onClick={() => onNavigate('settings')} className="text-xs font-medium text-amber-700 dark:text-amber-300 hover:underline shrink-0">
+            View setup
+          </button>
+        </div>
+      )}
+
       {data.pendingApprovals > 0 && (
         <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200">
