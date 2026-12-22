@@ -31,7 +31,7 @@ export const WorkflowBuilder: React.FC<{
   tools: ToolDefinition[];
   agents: AgentDto[];
   onSave: (payload: Partial<WorkflowDto>, existingId?: string) => Promise<WorkflowDto>;
-  onRun: (workflowId: string, input: Record<string, unknown>, workflowObj?: WorkflowDto) => Promise<void>;
+  onRun: (workflowId: string, input: Record<string, unknown>, workflowObj?: WorkflowDto, singleStepId?: string) => Promise<void>;
   onClose: () => void;
 }> = ({ workflow, tools, agents, onSave, onRun, onClose }) => {
   const [name, setName] = useState(workflow?.name || 'New Workflow');
@@ -169,6 +169,24 @@ export const WorkflowBuilder: React.FC<{
       await onRun(saved.id, (payload.defaultInput || {}) as Record<string, unknown>, saved);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Run failed');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleRunSingleStep = async () => {
+    setError(null);
+    const payload = buildPayload();
+    if (!payload || !payload.steps) return;
+    const step = payload.steps[selectedIdx];
+    if (!step) return;
+    setRunning(true);
+    try {
+      const saved = await onSave(payload, savedId);
+      setSavedId(saved.id);
+      await onRun(saved.id, (payload.defaultInput || {}) as Record<string, unknown>, saved, step.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Single-step run failed');
     } finally {
       setRunning(false);
     }
@@ -390,11 +408,22 @@ export const WorkflowBuilder: React.FC<{
         <div className="xl:col-span-4">
           {selected && (
             <div className="panel p-4 space-y-3">
-              <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2">
+              <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2 gap-2">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1">
                   Step Inspector <ChevronRight className="h-3 w-3" /> #{selectedIdx + 1}
                 </h3>
-                <span className="font-mono text-[11px] text-zinc-400">{selected.type}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={saving || running}
+                    onClick={handleRunSingleStep}
+                    className="btn-secondary px-2 py-0.5 text-[11px]"
+                    title="Execute only this single step (saves API quota)"
+                  >
+                    <Play className="h-3 w-3" /> Run Step Only
+                  </button>
+                  <span className="font-mono text-[11px] text-zinc-400">{selected.type}</span>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2">

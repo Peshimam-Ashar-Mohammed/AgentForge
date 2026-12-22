@@ -111,12 +111,18 @@ export const api = {
     deleteWorkflowLocal(id);
     return res;
   },
-  runWorkflow: async (id: string, input?: Record<string, unknown>, async = false, workflowOverride?: WorkflowDto) => {
+  runWorkflow: async (
+    id: string,
+    input?: Record<string, unknown>,
+    async = false,
+    workflowOverride?: WorkflowDto,
+    singleStepId?: string
+  ) => {
     const workflow = workflowOverride || getWorkflowLocal(id);
     const agents = getAllAgentsLocal();
     const res = await request<WorkflowExecution & { _detail?: ExecutionDetail }>(`/workflows/${id}/run`, {
       method: 'POST',
-      body: JSON.stringify({ input, async, workflow, agents }),
+      body: JSON.stringify({ input, async, workflow, agents, singleStepId }),
     });
     if (res._detail) {
       saveExecutionDetailLocal(res._detail);

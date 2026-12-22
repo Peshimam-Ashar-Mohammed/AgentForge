@@ -1111,15 +1111,22 @@ export async function execTool(name, args = {}, env = {}) {
   }
 }
 
-function buildStepContextSummary(stepOutputs) {
+function buildStepContextSummary(stepOutputs, options = {}) {
+  const { preferAiSummary = false } = options;
+  const entries = Object.entries(stepOutputs || {});
   const sections = [];
-  for (const [stepId, out] of Object.entries(stepOutputs || {})) {
-    // Avoid double-sending giant nested JSON reports or verbose agent traces
+
+  // When generating the final report, if an AGENT_TASK/LLM_PROMPT already synthesized findings,
+  // send that synthesis + compact metadata only so we don't double-send giant source files (saves ~50% TPM!).
+  const hasSynthesis = preferAiSummary && entries.some(([, o]) => o && (typeof o.answer === 'string' || typeof o.response === 'string') && !o.mockMode);
+
+  for (const [stepId, out] of entries) {
     const compact = out && typeof out === 'object' ? { ...out } : out;
     if (compact && typeof compact === 'object') {
       delete compact.trace;
-      if (compact.rateLimited) {
-        compact.skippedDueToRateLimit = true;
+      if (compact.rateLimited) compact.skippedDueToRateLimit = true;
+      if (hasSynthesis && typeof compact.content === 'string' && compact.content.length > 400) {
+        compact.content = `[Already analyzed by prior agent step; ${compact.content.length} chars omitted to conserve API quota]`;
       }
     }
     const serialized = JSON.stringify(compact);
@@ -1520,7 +1527,7 @@ export async function continueLoop(state, exec, wf, startIdx, env = {}) {
           const llmCfg = resolveLlmConfig(env);
           if (llmCfg.mode === 'error') throw new Error(llmCfg.error);
           const resolvedPrompt = interpolate(def.prompt || 'Generate a validated structured JSON engineering report.', input, stepOutputs);
-          const contextSummary = buildStepContextSummary(stepOutputs);
+          const contextSummary = buildStepContextSummary(stepOutputs, { preferAiSummary: true });
           const repoMeta = stepOutputs.fetch_metadata || stepOutputs.fetch_repo || {};
           resolvedInputRecord = {
             provider: llmCfg.providerName,
@@ -1740,13 +1747,22 @@ export default {
         if (sub === '/run' && method === 'POST') {
           const body = await request.json().catch(() => ({}));
           // Fallback to client-supplied workflow definition if another isolate handled create/update
-          if (!wf && body.workflow && Array.isArray(body.workflow.steps)) {
-            wf = { ...body.workflow, id };
-            state.workflows.unshift(wf);
+          let runTarget = wf;
+          if (!runTarget && body.workflow && Array.isArray(body.workflow.steps)) {
+            runTarget = { ...body.workflow, id };
+            if (!body.singleStepId) {
+              state.workflows.unshift(runTarget);
+            }
           }
-          if (!wf) return json({ message: 'Workflow not found. Please save the workflow and try again.' }, 404);
-          if (!Array.isArray(wf.steps) || wf.steps.length === 0) {
+          if (!runTarget) return json({ message: 'Workflow not found. Please save the workflow and try again.' }, 404);
+          if (!Array.isArray(runTarget.steps) || runTarget.steps.length === 0) {
             return json({ message: 'Workflow has no steps configured.' }, 400);
+          }
+          // Single-step execution mode (runs only the chosen step, never mutates saved workflow)
+          if (body.singleStepId) {
+            const match = runTarget.steps.find((s) => s.id === body.singleStepId);
+            if (!match) return json({ message: `Step '${body.singleStepId}' not found.` }, 404);
+            runTarget = { ...runTarget, name: `${runTarget.name} — Step: ${match.name}`, steps: [match] };
           }
           if (Array.isArray(body.agents)) {
             for (const ag of body.agents) {
@@ -1755,8 +1771,8 @@ export default {
               }
             }
           }
-          const input = body.input && Object.keys(body.input).length ? body.input : (wf.defaultInput || {});
-          const exec = await runWorkflow(state, wf, input, 'admin@agentforge.local', effectiveEnv);
+          const input = body.input && Object.keys(body.input).length ? body.input : (runTarget.defaultInput || {});
+          const exec = await runWorkflow(state, runTarget, input, 'admin@agentforge.local', effectiveEnv);
           const _detail = {
             execution: exec,
             input: JSON.parse(exec.inputJson || 'null'),

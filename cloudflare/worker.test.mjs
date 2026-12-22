@@ -389,4 +389,28 @@ describe('AgentForge Cloudflare Worker — Real AI & Tool Execution', () => {
     assert.ok(body._detail?.steps?.length === 1);
     assert.match(body._detail.steps[0].outputJson, /Filza-Interpreter/);
   });
+
+  it('runs only a single requested step when singleStepId is provided (never runs all steps)', async () => {
+    const multiStepWf = {
+      id: 'wf-single-step',
+      name: 'Multi Step',
+      steps: [
+        { id: 'step_a', name: 'Step A', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'A' }, maxRetries: 0 },
+        { id: 'step_b', name: 'Step B', type: 'TOOL_CALL', toolName: 'calculator', config: { expression: '5 * 9' }, maxRetries: 0 },
+        { id: 'step_c', name: 'Step C', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'C' }, maxRetries: 0 },
+      ],
+    };
+    const req = new Request('https://agentforge.test/api/v1/workflows/wf-single-step/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: {}, workflow: multiStepWf, singleStepId: 'step_b' }),
+    });
+    const res = await worker.fetch(req, {});
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.status, 'COMPLETED');
+    assert.equal(body._detail.steps.length, 1);
+    assert.equal(body._detail.steps[0].stepId, 'step_b');
+    assert.match(body._detail.steps[0].outputJson, /45/);
+  });
 });

@@ -145,9 +145,9 @@ export default function App() {
     if (executionId) setSelectedExecutionId(executionId);
   };
 
-  const handleRunWorkflow = async (id: string, input: Record<string, unknown>, async = false, wfObj?: WorkflowDto) => {
+  const handleRunWorkflow = async (id: string, input: Record<string, unknown>, async = false, wfObj?: WorkflowDto, singleStepId?: string) => {
     const resolvedWf = wfObj || workflows.find((w) => w.id === id);
-    const exec = await api.runWorkflow(id, input, async, resolvedWf);
+    const exec = await api.runWorkflow(id, input, async, resolvedWf, singleStepId);
     await refreshAll();
     setSelectedExecutionId(exec.id);
     setActiveTab('executions');

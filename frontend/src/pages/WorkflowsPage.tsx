@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Copy, Edit3, GitBranch, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import type { AgentDto, ToolDefinition, WorkflowDto } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
@@ -13,7 +13,7 @@ export const WorkflowsPage: React.FC<{
   onUpdate: (id: string, payload: Partial<WorkflowDto>) => Promise<WorkflowDto>;
   onDuplicate: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
-  onRun: (id: string, input: Record<string, unknown>, async?: boolean, workflowObj?: WorkflowDto) => Promise<void>;
+  onRun: (id: string, input: Record<string, unknown>, async?: boolean, workflowObj?: WorkflowDto, singleStepId?: string) => Promise<void>;
 }> = ({ workflows, tools, agents, onCreate, onUpdate, onDuplicate, onDelete, onRun }) => {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<WorkflowDto | 'new' | null>(null);
@@ -22,8 +22,10 @@ export const WorkflowsPage: React.FC<{
   const [runAsync, setRunAsync] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
 
   const openRunModal = (wf: WorkflowDto) => {
+    if (inFlightRef.current) return;
     setRunModalWf(wf);
     setRunInputText(JSON.stringify(wf.defaultInput || {}, null, 2));
     setRunAsync(false);
@@ -31,7 +33,7 @@ export const WorkflowsPage: React.FC<{
   };
 
   const confirmRun = async () => {
-    if (!runModalWf) return;
+    if (!runModalWf || inFlightRef.current) return;
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(runInputText || '{}');
@@ -39,6 +41,7 @@ export const WorkflowsPage: React.FC<{
       setRunError('Input payload must be valid JSON.');
       return;
     }
+    inFlightRef.current = true;
     setRunningId(runModalWf.id);
     setRunError(null);
     try {
@@ -47,6 +50,7 @@ export const WorkflowsPage: React.FC<{
     } catch (e) {
       setRunError(e instanceof Error ? e.message : 'Execution failed to start');
     } finally {
+      inFlightRef.current = false;
       setRunningId(null);
     }
   };
@@ -61,8 +65,8 @@ export const WorkflowsPage: React.FC<{
           const saved = existingId ? await onUpdate(existingId, payload) : await onCreate(payload);
           return saved;
         }}
-        onRun={async (id, input, wfObj) => {
-          await onRun(id, input, false, wfObj);
+        onRun={async (id, input, wfObj, singleStepId) => {
+          await onRun(id, input, false, wfObj, singleStepId);
         }}
         onClose={() => setEditing(null)}
       />
@@ -148,12 +152,12 @@ export const WorkflowsPage: React.FC<{
                       <div className="flex items-center justify-end gap-1">
                         <button
                           onClick={() => openRunModal(wf)}
-                          disabled={runningId === wf.id}
+                          disabled={Boolean(runningId)}
                           className="btn-primary px-2 py-1 text-xs"
-                          title="Run workflow"
+                          title="Run only this workflow"
                         >
                           <Play className="h-3 w-3" />
-                          {runningId === wf.id ? '...' : 'Run'}
+                          {runningId === wf.id ? 'Running...' : 'Run'}
                         </button>
                         <button onClick={() => setEditing(wf)} className="btn-secondary px-2 py-1" title="Open builder">
                           <Edit3 className="h-3 w-3" />

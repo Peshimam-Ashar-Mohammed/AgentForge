@@ -1,12 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
-  Copy,
-  Download,
+  Code2,
   FileText,
   RotateCcw,
   StopCircle,
@@ -16,6 +15,9 @@ import { api } from '../api';
 import type { ExecutionDetail, WorkflowExecution } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
+import { AiOutputViewer } from '../components/AiOutputViewer';
+import { MarkdownRenderer } from '../components/MarkdownRenderer';
+import { extractPrimaryReport, extractStepAiText } from '../utils/outputExtractor';
 
 export const ExecutionsPage: React.FC<{
   executions: WorkflowExecution[];
@@ -26,9 +28,9 @@ export const ExecutionsPage: React.FC<{
   const [filter, setFilter] = useState<string>('');
   const [detail, setDetail] = useState<ExecutionDetail | null>(null);
   const [expandedStep, setExpandedStep] = useState<string | null>(null);
+  const [stepRawMode, setStepRawMode] = useState<Record<string, boolean>>({});
   const [decisionNote, setDecisionNote] = useState('');
   const [acting, setActing] = useState(false);
-  const [copiedReport, setCopiedReport] = useState(false);
 
   const loadDetail = async (id: string) => {
     try {
@@ -49,7 +51,6 @@ export const ExecutionsPage: React.FC<{
     }
   }, [selectedExecutionId, executions.length]);
 
-  // Live poll while an execution is actively running/pending
   useEffect(() => {
     const hasActive = executions.some((e) => e.status === 'RUNNING' || e.status === 'PENDING');
     if (!hasActive) return;
@@ -60,62 +61,7 @@ export const ExecutionsPage: React.FC<{
     return () => clearInterval(timer);
   }, [executions, selectedExecutionId, onRefresh]);
 
-  const handleRerun = async (id: string) => {
-    setActing(true);
-    try {
-      const fresh = await api.rerunExecution(id);
-      await onRefresh();
-      onSelectExecution(fresh.id);
-      await loadDetail(fresh.id);
-    } finally {
-      setActing(false);
-    }
-  };
-
-  const copyReportJson = async (report: Record<string, unknown>) => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
-      setCopiedReport(true);
-      setTimeout(() => setCopiedReport(false), 1800);
-    } catch {
-      // clipboard unavailable in restricted environments
-    }
-  };
-
-  const downloadReportMarkdown = (report: Record<string, unknown>) => {
-    const lines: string[] = [
-      `# ${String(report.title || 'Project Report')}`,
-      '',
-      `**Provider:** ${String(report.provider || '-')} | **Source:** ${String(report.dataSource || '-')} | **Generated:** ${String(report.generatedAt || '')}`,
-      '',
-      '## Executive Summary',
-      String(report.executiveSummary || ''),
-      '',
-    ];
-    if (report.metrics && typeof report.metrics === 'object') {
-      lines.push('## Metrics');
-      for (const [k, v] of Object.entries(report.metrics as Record<string, unknown>)) {
-        lines.push(`- **${k}:** ${String(v)}`);
-      }
-      lines.push('');
-    }
-    if (Array.isArray(report.techStack) && report.techStack.length > 0) {
-      lines.push('## Tech Stack', (report.techStack as unknown[]).map(String).join(', '), '');
-    }
-    if (Array.isArray(report.keyFindings) && report.keyFindings.length > 0) {
-      lines.push('## Key Findings', ...(report.keyFindings as unknown[]).map((f) => `- ${String(f)}`), '');
-    }
-    if (Array.isArray(report.recommendations) && report.recommendations.length > 0) {
-      lines.push('## Recommendations', ...(report.recommendations as unknown[]).map((r) => `- ${String(r)}`), '');
-    }
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `agentforge-report-${detail?.execution.id.slice(0, 8) || 'export'}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  const primaryReport = useMemo(() => (detail ? extractPrimaryReport(detail) : null), [detail]);
 
   const handleDecision = async (approvalId: string, approved: boolean) => {
     setActing(true);
@@ -124,6 +70,19 @@ export const ExecutionsPage: React.FC<{
       setDecisionNote('');
       await onRefresh();
       if (selectedExecutionId) await loadDetail(selectedExecutionId);
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleRerun = async (id: string) => {
+    if (acting) return;
+    setActing(true);
+    try {
+      const fresh = await api.rerunExecution(id);
+      await onRefresh();
+      onSelectExecution(fresh.id);
+      await loadDetail(fresh.id);
     } finally {
       setActing(false);
     }
@@ -140,9 +99,7 @@ export const ExecutionsPage: React.FC<{
     }
   };
 
-  const filtered = filter
-    ? executions.filter((e) => e.status === filter)
-    : executions;
+  const filtered = filter ? executions.filter((e) => e.status === filter) : executions;
 
   return (
     <div className="space-y-4">
@@ -150,7 +107,7 @@ export const ExecutionsPage: React.FC<{
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">Executions</h2>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Inspect step timelines, tool calls, token usage, retry history, approval gates, and structured reports.
+            Read formatted AI reports, inspect step timelines, tool calls, token usage, retries, and approval gates.
           </p>
         </div>
         <select
@@ -172,11 +129,12 @@ export const ExecutionsPage: React.FC<{
         <EmptyState
           icon={Activity}
           title="No executions yet"
-          description="Run any workflow from the Overview or Workflows page to inspect its live execution history."
+          description="Run any workflow from the Overview or Workflows page to inspect its formatted output and execution timeline."
         />
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-          <div className="xl:col-span-4 space-y-1.5 max-h-[75vh] overflow-y-auto pr-1">
+          {/* Execution List */}
+          <div className="xl:col-span-4 space-y-1.5 max-h-[78vh] overflow-y-auto pr-1">
             {filtered.map((exec) => {
               const active = exec.id === selectedExecutionId;
               return (
@@ -204,12 +162,14 @@ export const ExecutionsPage: React.FC<{
             })}
           </div>
 
-          <div className="xl:col-span-8 space-y-4">
+          {/* Detail Pane */}
+          <div className="xl:col-span-8 space-y-4 min-w-0">
             {detail && (
               <>
+                {/* Execution Header */}
                 <div className="panel p-4">
                   <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                    <div>
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                           {detail.execution.workflowName}
@@ -221,21 +181,26 @@ export const ExecutionsPage: React.FC<{
                         <span>Provider: {detail.execution.llmProvider || '-'}</span>
                         {detail.execution.llmModel && <span>Model: {detail.execution.llmModel}</span>}
                         <span>Duration: {detail.execution.totalDurationMs} ms</span>
-                        <span>Tokens: {detail.execution.totalTokens}</span>
+                        <span>Tokens: {detail.execution.totalTokens.toLocaleString()}</span>
                         <span>By: {detail.execution.triggeredBy}</span>
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {(detail.execution.status === 'COMPLETED' || detail.execution.status === 'FAILED' || detail.execution.status === 'CANCELLED') && (
+                      {(detail.execution.status === 'COMPLETED' ||
+                        detail.execution.status === 'COMPLETED_MOCK' ||
+                        detail.execution.status === 'FAILED' ||
+                        detail.execution.status === 'CANCELLED') && (
                         <button
                           disabled={acting}
                           onClick={() => handleRerun(detail.execution.id)}
                           className="btn-secondary text-xs px-2.5 py-1"
                         >
-                          <RotateCcw className="h-3.5 w-3.5" /> Re-run
+                          <RotateCcw className="h-3.5 w-3.5" /> {acting ? 'Running...' : 'Re-run'}
                         </button>
                       )}
-                      {(detail.execution.status === 'RUNNING' || detail.execution.status === 'AWAITING_APPROVAL' || detail.execution.status === 'PENDING') && (
+                      {(detail.execution.status === 'RUNNING' ||
+                        detail.execution.status === 'AWAITING_APPROVAL' ||
+                        detail.execution.status === 'PENDING') && (
                         <button
                           disabled={acting}
                           onClick={() => handleCancel(detail.execution.id)}
@@ -248,11 +213,11 @@ export const ExecutionsPage: React.FC<{
                   </div>
                   {detail.execution.status === 'COMPLETED_MOCK' && (
                     <div className="mt-3 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                      <strong>Mock Execution:</strong> Tool steps executed against real APIs, but AI steps used the mock provider because no real <code className="font-mono">LLM_API_KEY</code> was configured. Configure a real OpenAI-compatible provider secret and click <strong>Re-run</strong> for genuine analysis.
+                      <strong>Mock Execution:</strong> Tool steps executed against real APIs, but AI steps used the mock provider because no real <code className="font-mono">LLM_API_KEY</code> was configured. Add your key in <strong>Settings</strong> and click <strong>Re-run</strong> for genuine analysis.
                     </div>
                   )}
                   {detail.execution.errorMessage && (
-                    <div className="mt-3 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono">
+                    <div className="mt-3 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono break-words">
                       {detail.execution.errorMessage}
                     </div>
                   )}
@@ -302,108 +267,24 @@ export const ExecutionsPage: React.FC<{
                   </div>
                 ))}
 
-                {/* Structured Report Card */}
-                {detail.report && (
-                  <div className="panel p-5 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2.5">
-                      <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
-                        <FileText className="h-3.5 w-3.5" /> Structured Project Report
-                      </h4>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-[11px] text-zinc-500 hidden sm:inline">
-                          {String(detail.report.provider || '-')} &middot; {String(detail.report.dataSource || '-')}
-                        </span>
-                        <button
-                          onClick={() => copyReportJson(detail.report!)}
-                          className="btn-secondary px-2 py-1 text-[11px]"
-                        >
-                          <Copy className="h-3 w-3" /> {copiedReport ? 'Copied' : 'JSON'}
-                        </button>
-                        <button
-                          onClick={() => downloadReportMarkdown(detail.report!)}
-                          className="btn-secondary px-2 py-1 text-[11px]"
-                        >
-                          <Download className="h-3 w-3" /> Markdown
-                        </button>
-                      </div>
+                {/* AI Output Viewer (Formatted Markdown Report + Actions) */}
+                {primaryReport ? (
+                  <AiOutputViewer
+                    report={primaryReport}
+                    status={detail.execution.status}
+                    executionId={detail.execution.id}
+                  />
+                ) : (
+                  detail.execution.status !== 'AWAITING_APPROVAL' && (
+                    <div className="panel px-5 py-6 flex items-center gap-3 text-xs text-zinc-500">
+                      <FileText className="h-4 w-4 shrink-0 text-zinc-400" />
+                      <span>
+                        {detail.execution.status === 'FAILED'
+                          ? 'No AI report was generated because the execution failed. Inspect the failing step below for details.'
+                          : 'No AI-generated text report was produced by this workflow. Inspect the step timeline and tool outputs below.'}
+                      </span>
                     </div>
-                    <div>
-                      <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-                        {String(detail.report.title || 'Project Report')}
-                      </h3>
-                      <p className="text-xs text-zinc-600 dark:text-zinc-300 mt-1.5 leading-relaxed">
-                        {String(detail.report.executiveSummary || '')}
-                      </p>
-                    </div>
-
-                    {Boolean(detail.report.metrics && typeof detail.report.metrics === 'object') && (() => {
-                      const entries = Object.entries(detail.report.metrics as Record<string, unknown>);
-                      const numeric = entries.filter(([, v]) => typeof v === 'number');
-                      const textMeta = entries.filter(([, v]) => typeof v !== 'number');
-                      return (
-                        <div className="space-y-2">
-                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                            {numeric.map(([k, v]) => (
-                              <div key={k} className="panel-subtle p-2.5">
-                                <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                                  {k.replace(/([A-Z])/g, ' $1')}
-                                </div>
-                                <div className="font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100 mt-0.5">
-                                  {Number(v).toLocaleString()}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                          {textMeta.map(([k, v]) => (
-                            <div key={k} className="panel-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span className="text-[10px] uppercase tracking-wider text-zinc-500">
-                                {k.replace(/([A-Z])/g, ' $1')}
-                              </span>
-                              <span className="font-mono text-zinc-900 dark:text-zinc-100 break-words">
-                                {String(v)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      );
-                    })()}
-
-                    {Array.isArray(detail.report.techStack) && detail.report.techStack.length > 0 && (
-                      <div>
-                        <div className="text-[11px] font-medium text-zinc-500 mb-1.5">Detected Tech Stack</div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(detail.report.techStack as unknown[]).map((tech, i) => (
-                            <span key={i} className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 font-mono text-[11px]">
-                              {String(tech)}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-                      {Array.isArray(detail.report.keyFindings) && (
-                        <div>
-                          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 mb-1.5">Key Findings</div>
-                          <ul className="space-y-1 text-xs text-zinc-600 dark:text-zinc-300 list-disc pl-4">
-                            {(detail.report.keyFindings as unknown[]).map((item, i) => (
-                              <li key={i}>{String(item)}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                      {Array.isArray(detail.report.recommendations) && (
-                        <div>
-                          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 mb-1.5">Recommendations</div>
-                          <ul className="space-y-1 text-xs text-zinc-600 dark:text-zinc-300 list-disc pl-4">
-                            {(detail.report.recommendations as unknown[]).map((item, i) => (
-                              <li key={i}>{String(item)}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                  )
                 )}
 
                 {/* Execution Timeline */}
@@ -416,6 +297,8 @@ export const ExecutionsPage: React.FC<{
                   <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
                     {detail.steps.map((s) => {
                       const isOpen = expandedStep === s.id;
+                      const aiText = extractStepAiText(s);
+                      const showRaw = Boolean(stepRawMode[s.id]);
                       return (
                         <div key={s.id}>
                           <button
@@ -423,10 +306,18 @@ export const ExecutionsPage: React.FC<{
                             className="w-full px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-zinc-50 dark:hover:bg-zinc-800/40 text-left transition-colors"
                           >
                             <div className="flex items-center gap-2 min-w-0">
-                              {isOpen ? <ChevronDown className="h-3.5 w-3.5 text-zinc-400" /> : <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />}
+                              {isOpen ? (
+                                <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                              )}
                               <span className="font-mono text-[11px] text-zinc-400">#{s.stepOrder + 1}</span>
-                              <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">{s.stepName}</span>
-                              <span className="font-mono text-[10px] text-zinc-500 hidden sm:inline">{s.stepType}</span>
+                              <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                                {s.stepName}
+                              </span>
+                              <span className="font-mono text-[10px] text-zinc-500 hidden sm:inline">
+                                {s.stepType}
+                              </span>
                             </div>
                             <div className="flex items-center gap-3 shrink-0">
                               {s.attemptCount > 1 && (
@@ -440,20 +331,44 @@ export const ExecutionsPage: React.FC<{
                             </div>
                           </button>
                           {isOpen && (
-                            <div className="px-4 pb-3 pt-1 bg-zinc-50/60 dark:bg-zinc-950/60 space-y-2">
+                            <div className="px-4 pb-4 pt-2 bg-zinc-50/60 dark:bg-zinc-950/60 space-y-3">
                               {s.errorMessage && (
-                                <div className="text-xs font-mono text-red-600 dark:text-red-400">{s.errorMessage}</div>
-                              )}
-                              {s.inputJson && (
-                                <div>
-                                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Input</div>
-                                  <pre className="code-block max-h-40">{pretty(s.inputJson)}</pre>
+                                <div className="text-xs font-mono text-red-600 dark:text-red-400 break-words">
+                                  {s.errorMessage}
                                 </div>
                               )}
                               {s.outputJson && (
                                 <div>
-                                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Output</div>
-                                  <pre className="code-block max-h-56">{pretty(s.outputJson)}</pre>
+                                  <div className="flex items-center justify-between mb-1.5">
+                                    <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                      {aiText && !showRaw ? 'Formatted Output' : 'Output (JSON)'}
+                                    </span>
+                                    {aiText && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setStepRawMode((prev) => ({ ...prev, [s.id]: !prev[s.id] }))
+                                        }
+                                        className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                                      >
+                                        <Code2 className="h-3 w-3" />
+                                        {showRaw ? 'View formatted' : 'View raw JSON'}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {aiText && !showRaw ? (
+                                    <div className="rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 max-h-[52vh] overflow-y-auto">
+                                      <MarkdownRenderer content={aiText} />
+                                    </div>
+                                  ) : (
+                                    <pre className="code-block max-h-72">{pretty(s.outputJson)}</pre>
+                                  )}
+                                </div>
+                              )}
+                              {s.inputJson && (
+                                <div>
+                                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Input</div>
+                                  <pre className="code-block max-h-48">{pretty(s.inputJson)}</pre>
                                 </div>
                               )}
                             </div>
@@ -464,7 +379,7 @@ export const ExecutionsPage: React.FC<{
                   </div>
                 </div>
 
-                {/* Tool Call Log */}
+                {/* Tool Call Audit */}
                 {detail.toolCalls.length > 0 && (
                   <div className="panel overflow-hidden">
                     <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800">
@@ -499,7 +414,7 @@ export const ExecutionsPage: React.FC<{
                             {tc.resultJson && (
                               <div>
                                 <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Result</div>
-                                <pre className="code-block max-h-56">{pretty(tc.resultJson)}</pre>
+                                <pre className="code-block max-h-60">{pretty(tc.resultJson)}</pre>
                               </div>
                             )}
                           </div>
