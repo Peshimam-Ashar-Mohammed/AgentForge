@@ -1501,7 +1501,8 @@ export default {
       if (path === '/workflows' && method === 'GET') return json(state.workflows);
       if (path === '/workflows' && method === 'POST') {
         const body = await request.json();
-        const wf = { ...body, id: uid(), version: 1, demo: false, createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
+        const wf = { ...body, id: body.id || uid(), version: 1, demo: false, createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
+        state.workflows = state.workflows.filter((w) => w.id !== wf.id);
         state.workflows.unshift(wf);
         state.auditLogs.unshift({ id: uid(), actor: 'admin@agentforge.local', action: 'WORKFLOW_CREATED', resourceType: 'WORKFLOW', resourceId: wf.id, detailsJson: JSON.stringify({ name: wf.name }), createdAt: nowIso() });
         return json(wf);
@@ -1509,12 +1510,19 @@ export default {
       const wfMatch = path.match(/^\/workflows\/([^/]+)(\/duplicate|\/run)?$/);
       if (wfMatch) {
         const [, id, sub] = wfMatch;
-        const wf = state.workflows.find((w) => w.id === id);
-        if (!wf) return json({ message: 'Workflow not found' }, 404);
-        if (!sub && method === 'GET') return json(wf);
+        let wf = state.workflows.find((w) => w.id === id);
+        if (!sub && method === 'GET') {
+          return wf ? json(wf) : json({ message: 'Workflow not found' }, 404);
+        }
         if (!sub && method === 'PUT') {
           const body = await request.json();
-          Object.assign(wf, body, { version: wf.version + 1, updatedAt: nowIso() });
+          if (wf) {
+            Object.assign(wf, body, { id, version: wf.version + 1, updatedAt: nowIso() });
+          } else {
+            // Upsert cleanly if this isolate restarted
+            wf = { ...body, id, version: (body.version || 0) + 1, demo: Boolean(body.demo), createdBy: body.createdBy || 'admin@agentforge.local', createdAt: body.createdAt || nowIso(), updatedAt: nowIso() };
+            state.workflows.unshift(wf);
+          }
           state.auditLogs.unshift({ id: uid(), actor: 'admin@agentforge.local', action: 'WORKFLOW_UPDATED', resourceType: 'WORKFLOW', resourceId: wf.id, detailsJson: JSON.stringify({ name: wf.name }), createdAt: nowIso() });
           return json(wf);
         }
@@ -1523,15 +1531,43 @@ export default {
           return json({ deleted: true, id });
         }
         if (sub === '/duplicate' && method === 'POST') {
-          const copy = { ...JSON.parse(JSON.stringify(wf)), id: uid(), name: `${wf.name} (Copy)`, demo: false, status: 'DRAFT', version: 1, createdAt: nowIso(), updatedAt: nowIso() };
+          const body = await request.json().catch(() => ({}));
+          const source = wf || body.workflow;
+          if (!source) return json({ message: 'Workflow not found' }, 404);
+          const copy = { ...JSON.parse(JSON.stringify(source)), id: uid(), name: `${source.name} (Copy)`, demo: false, status: 'DRAFT', version: 1, createdAt: nowIso(), updatedAt: nowIso() };
           state.workflows.unshift(copy);
           return json(copy);
         }
         if (sub === '/run' && method === 'POST') {
           const body = await request.json().catch(() => ({}));
+          // Fallback to client-supplied workflow definition if another isolate handled create/update
+          if (!wf && body.workflow && Array.isArray(body.workflow.steps)) {
+            wf = { ...body.workflow, id };
+            state.workflows.unshift(wf);
+          }
+          if (!wf) return json({ message: 'Workflow not found. Please save the workflow and try again.' }, 404);
+          if (!Array.isArray(wf.steps) || wf.steps.length === 0) {
+            return json({ message: 'Workflow has no steps configured.' }, 400);
+          }
+          if (Array.isArray(body.agents)) {
+            for (const ag of body.agents) {
+              if (ag?.id && !state.agents.some((existing) => existing.id === ag.id)) {
+                state.agents.push(ag);
+              }
+            }
+          }
           const input = body.input && Object.keys(body.input).length ? body.input : (wf.defaultInput || {});
           const exec = await runWorkflow(state, wf, input, 'admin@agentforge.local', effectiveEnv);
-          return json(exec);
+          const _detail = {
+            execution: exec,
+            input: JSON.parse(exec.inputJson || 'null'),
+            output: JSON.parse(exec.outputJson || 'null'),
+            report: exec.reportJson ? JSON.parse(exec.reportJson) : null,
+            steps: state.steps[exec.id] || [],
+            toolCalls: state.toolCalls[exec.id] || [],
+            approvals: state.approvals.filter((a) => a.executionId === exec.id),
+          };
+          return json({ ...exec, _detail });
         }
       }
 
@@ -1539,17 +1575,23 @@ export default {
       if (path === '/agents' && method === 'GET') return json(state.agents);
       if (path === '/agents' && method === 'POST') {
         const body = await request.json();
-        const ag = { ...body, id: uid(), createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
+        const ag = { ...body, id: body.id || uid(), createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
+        state.agents = state.agents.filter((a) => a.id !== ag.id);
         state.agents.unshift(ag);
         return json(ag);
       }
       const agMatch = path.match(/^\/agents\/([^/]+)$/);
       if (agMatch) {
         const id = agMatch[1];
-        const ag = state.agents.find((a) => a.id === id);
-        if (!ag) return json({ message: 'Agent not found' }, 404);
+        let ag = state.agents.find((a) => a.id === id);
         if (method === 'PUT') {
-          Object.assign(ag, await request.json(), { updatedAt: nowIso() });
+          const body = await request.json();
+          if (ag) {
+            Object.assign(ag, body, { id, updatedAt: nowIso() });
+          } else {
+            ag = { ...body, id, createdBy: body.createdBy || 'admin@agentforge.local', createdAt: body.createdAt || nowIso(), updatedAt: nowIso() };
+            state.agents.unshift(ag);
+          }
           return json(ag);
         }
         if (method === 'DELETE') {
@@ -1582,7 +1624,7 @@ export default {
       if (exMatch) {
         const [, id, sub] = exMatch;
         const exec = state.executions.find((e) => e.id === id);
-        if (!exec) return json({ message: 'Execution not found' }, 404);
+        if (!exec && sub !== '/rerun') return json({ message: 'Execution not found' }, 404);
         if (!sub && method === 'GET') {
           return json({
             execution: exec,
@@ -1601,9 +1643,28 @@ export default {
           return json(exec);
         }
         if (sub === '/rerun' && method === 'POST') {
-          const wf = state.workflows.find((w) => w.id === exec.workflowId);
-          if (!wf) return json({ message: 'Original workflow missing' }, 404);
-          return json(await runWorkflow(state, wf, JSON.parse(exec.inputJson || '{}'), 'admin@agentforge.local', effectiveEnv));
+          const body = await request.json().catch(() => ({}));
+          const wf = state.workflows.find((w) => w.id === (exec?.workflowId || body.workflow?.id)) || body.workflow;
+          if (!wf || !Array.isArray(wf.steps)) return json({ message: 'Original workflow missing' }, 404);
+          if (Array.isArray(body.agents)) {
+            for (const ag of body.agents) {
+              if (ag?.id && !state.agents.some((existing) => existing.id === ag.id)) state.agents.push(ag);
+            }
+          }
+          const input = body.input && Object.keys(body.input).length
+            ? body.input
+            : (exec ? JSON.parse(exec.inputJson || '{}') : (wf.defaultInput || {}));
+          const fresh = await runWorkflow(state, wf, input, 'admin@agentforge.local', effectiveEnv);
+          const _detail = {
+            execution: fresh,
+            input: JSON.parse(fresh.inputJson || 'null'),
+            output: JSON.parse(fresh.outputJson || 'null'),
+            report: fresh.reportJson ? JSON.parse(fresh.reportJson) : null,
+            steps: state.steps[fresh.id] || [],
+            toolCalls: state.toolCalls[fresh.id] || [],
+            approvals: state.approvals.filter((a) => a.executionId === fresh.id),
+          };
+          return json({ ...fresh, _detail });
         }
       }
 
@@ -1611,11 +1672,35 @@ export default {
       if (path === '/approvals' && method === 'GET') return json(state.approvals);
       const apMatch = path.match(/^\/approvals\/([^/]+)\/decide$/);
       if (apMatch && method === 'POST') {
-        const a = state.approvals.find((x) => x.id === apMatch[1]);
+        const body = await request.json().catch(() => ({}));
+        let a = state.approvals.find((x) => x.id === apMatch[1]);
+        let exec = a ? state.executions.find((e) => e.id === a.executionId) : null;
+
+        // Rehydrate paused execution cleanly if another isolate created it
+        if (!a && body.detail?.execution && body.detail?.approvals) {
+          const d = body.detail;
+          exec = d.execution;
+          state.executions.unshift(exec);
+          state.steps[exec.id] = d.steps || [];
+          state.toolCalls[exec.id] = d.toolCalls || [];
+          for (const ap of d.approvals) {
+            if (!state.approvals.some((x) => x.id === ap.id)) state.approvals.unshift(ap);
+          }
+          a = state.approvals.find((x) => x.id === apMatch[1]);
+        }
         if (!a) return json({ message: 'Approval not found' }, 404);
-        const body = await request.json();
-        const exec = state.executions.find((e) => e.id === a.executionId);
-        const wf = exec ? state.workflows.find((w) => w.id === exec.workflowId) : null;
+
+        let wf = exec ? state.workflows.find((w) => w.id === exec.workflowId) : null;
+        if (!wf && body.workflow) {
+          wf = body.workflow;
+          state.workflows.unshift(wf);
+        }
+        if (Array.isArray(body.agents)) {
+          for (const ag of body.agents) {
+            if (ag?.id && !state.agents.some((existing) => existing.id === ag.id)) state.agents.push(ag);
+          }
+        }
+
         a.status = body.approved ? 'APPROVED' : 'REJECTED';
         a.decidedBy = 'admin@agentforge.local';
         a.decisionNote = body.note || '';
@@ -1634,7 +1719,16 @@ export default {
             await continueLoop(state, exec, wf, exec.currentStepIndex + 1, effectiveEnv);
           }
         }
-        return json({ approval: a, execution: exec });
+        const _detail = exec ? {
+          execution: exec,
+          input: JSON.parse(exec.inputJson || 'null'),
+          output: JSON.parse(exec.outputJson || 'null'),
+          report: exec.reportJson ? JSON.parse(exec.reportJson) : null,
+          steps: state.steps[exec.id] || [],
+          toolCalls: state.toolCalls[exec.id] || [],
+          approvals: state.approvals.filter((x) => x.executionId === exec.id),
+        } : undefined;
+        return json({ approval: a, execution: exec, _detail });
       }
 
       // Live LLM connection test (accepts BYOK headers or server secrets, never returns key)

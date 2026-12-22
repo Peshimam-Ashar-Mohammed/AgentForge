@@ -1,4 +1,17 @@
 import { buildByokHeaders, type ByokConfig } from './byok';
+import {
+  deleteAgentLocal,
+  deleteWorkflowLocal,
+  getAllAgentsLocal,
+  getExecutionDetailLocal,
+  getWorkflowLocal,
+  mergeAgents,
+  mergeExecutions,
+  mergeWorkflows,
+  saveAgentLocal,
+  saveExecutionDetailLocal,
+  saveWorkflowLocal,
+} from './edgeStore';
 import type {
   AgentDto,
   ApprovalRequest,
@@ -73,48 +86,117 @@ export const api = {
 
   overview: () => request<OverviewData>('/overview'),
 
-  listWorkflows: () => request<WorkflowDto[]>('/workflows'),
-  createWorkflow: (payload: Partial<WorkflowDto>) =>
-    request<WorkflowDto>('/workflows', { method: 'POST', body: JSON.stringify(payload) }),
-  updateWorkflow: (id: string, payload: Partial<WorkflowDto>) =>
-    request<WorkflowDto>(`/workflows/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  duplicateWorkflow: (id: string) =>
-    request<WorkflowDto>(`/workflows/${id}/duplicate`, { method: 'POST' }),
-  deleteWorkflow: (id: string) =>
-    request<{ deleted: boolean }>(`/workflows/${id}`, { method: 'DELETE' }),
-  runWorkflow: (id: string, input?: Record<string, unknown>, async = false) =>
-    request<WorkflowExecution>(`/workflows/${id}/run`, {
+  listWorkflows: async () => mergeWorkflows(await request<WorkflowDto[]>('/workflows')),
+  createWorkflow: async (payload: Partial<WorkflowDto>) => {
+    const created = await request<WorkflowDto>('/workflows', { method: 'POST', body: JSON.stringify(payload) });
+    saveWorkflowLocal(created);
+    return created;
+  },
+  updateWorkflow: async (id: string, payload: Partial<WorkflowDto>) => {
+    const updated = await request<WorkflowDto>(`/workflows/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
+    saveWorkflowLocal(updated);
+    return updated;
+  },
+  duplicateWorkflow: async (id: string) => {
+    const localWf = getWorkflowLocal(id);
+    const copy = await request<WorkflowDto>(`/workflows/${id}/duplicate`, {
       method: 'POST',
-      body: JSON.stringify({ input, async }),
-    }),
+      body: JSON.stringify(localWf ? { workflow: localWf } : {}),
+    });
+    saveWorkflowLocal(copy);
+    return copy;
+  },
+  deleteWorkflow: async (id: string) => {
+    const res = await request<{ deleted: boolean }>(`/workflows/${id}`, { method: 'DELETE' });
+    deleteWorkflowLocal(id);
+    return res;
+  },
+  runWorkflow: async (id: string, input?: Record<string, unknown>, async = false, workflowOverride?: WorkflowDto) => {
+    const workflow = workflowOverride || getWorkflowLocal(id);
+    const agents = getAllAgentsLocal();
+    const res = await request<WorkflowExecution & { _detail?: ExecutionDetail }>(`/workflows/${id}/run`, {
+      method: 'POST',
+      body: JSON.stringify({ input, async, workflow, agents }),
+    });
+    if (res._detail) {
+      saveExecutionDetailLocal(res._detail);
+    }
+    const { _detail, ...exec } = res;
+    return exec;
+  },
 
-  listAgents: () => request<AgentDto[]>('/agents'),
-  createAgent: (payload: Partial<AgentDto>) =>
-    request<AgentDto>('/agents', { method: 'POST', body: JSON.stringify(payload) }),
-  updateAgent: (id: string, payload: Partial<AgentDto>) =>
-    request<AgentDto>(`/agents/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  deleteAgent: (id: string) =>
-    request<{ deleted: boolean }>(`/agents/${id}`, { method: 'DELETE' }),
+  listAgents: async () => mergeAgents(await request<AgentDto[]>('/agents')),
+  createAgent: async (payload: Partial<AgentDto>) => {
+    const created = await request<AgentDto>('/agents', { method: 'POST', body: JSON.stringify(payload) });
+    saveAgentLocal(created);
+    return created;
+  },
+  updateAgent: async (id: string, payload: Partial<AgentDto>) => {
+    const updated = await request<AgentDto>(`/agents/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
+    saveAgentLocal(updated);
+    return updated;
+  },
+  deleteAgent: async (id: string) => {
+    const res = await request<{ deleted: boolean }>(`/agents/${id}`, { method: 'DELETE' });
+    deleteAgentLocal(id);
+    return res;
+  },
 
   listTools: () => request<ToolDefinition[]>('/tools'),
   executeTool: (name: string, args: Record<string, unknown>) =>
     request<ToolResult>(`/tools/${name}/execute`, { method: 'POST', body: JSON.stringify(args) }),
 
-  listExecutions: (status?: string) =>
-    request<WorkflowExecution[]>(status ? `/executions?status=${encodeURIComponent(status)}` : '/executions'),
-  getExecution: (id: string) => request<ExecutionDetail>(`/executions/${id}`),
+  listExecutions: async (status?: string) => {
+    const remote = await request<WorkflowExecution[]>(
+      status ? `/executions?status=${encodeURIComponent(status)}` : '/executions'
+    );
+    const merged = mergeExecutions(remote);
+    return status ? merged.filter((e) => e.status === status.toUpperCase()) : merged;
+  },
+  getExecution: async (id: string) => {
+    try {
+      const detail = await request<ExecutionDetail>(`/executions/${id}`);
+      saveExecutionDetailLocal(detail);
+      return detail;
+    } catch (err) {
+      const local = getExecutionDetailLocal(id);
+      if (local) return local;
+      throw err;
+    }
+  },
   cancelExecution: (id: string) =>
     request<WorkflowExecution>(`/executions/${id}/cancel`, { method: 'POST' }),
-  rerunExecution: (id: string) =>
-    request<WorkflowExecution>(`/executions/${id}/rerun`, { method: 'POST' }),
+  rerunExecution: async (id: string) => {
+    const cached = getExecutionDetailLocal(id);
+    const workflow = cached ? getWorkflowLocal(cached.execution.workflowId) : undefined;
+    const input = cached?.input && typeof cached.input === 'object' ? (cached.input as Record<string, unknown>) : undefined;
+    const res = await request<WorkflowExecution & { _detail?: ExecutionDetail }>(`/executions/${id}/rerun`, {
+      method: 'POST',
+      body: JSON.stringify({ workflow, input, agents: getAllAgentsLocal() }),
+    });
+    if (res._detail) {
+      saveExecutionDetailLocal(res._detail);
+    }
+    const { _detail, ...exec } = res;
+    return exec;
+  },
 
   listApprovals: (status?: string) =>
     request<ApprovalRequest[]>(status ? `/approvals?status=${encodeURIComponent(status)}` : '/approvals'),
-  decideApproval: (id: string, approved: boolean, note?: string) =>
-    request<{ approval: ApprovalRequest; execution: WorkflowExecution }>(`/approvals/${id}/decide`, {
-      method: 'POST',
-      body: JSON.stringify({ approved, note: note || '' }),
-    }),
+  decideApproval: async (id: string, approved: boolean, note?: string, detailSnapshot?: ExecutionDetail) => {
+    const workflow = detailSnapshot ? getWorkflowLocal(detailSnapshot.execution.workflowId) : undefined;
+    const res = await request<{ approval: ApprovalRequest; execution: WorkflowExecution; _detail?: ExecutionDetail }>(
+      `/approvals/${id}/decide`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approved, note: note || '', detail: detailSnapshot, workflow, agents: getAllAgentsLocal() }),
+      }
+    );
+    if (res._detail) {
+      saveExecutionDetailLocal(res._detail);
+    }
+    return { approval: res.approval, execution: res.execution };
+  },
 
   getSettings: () => request<SettingsData>('/settings'),
   getAuditLogs: () => request<AuditLogEntry[]>('/settings/audit-logs'),

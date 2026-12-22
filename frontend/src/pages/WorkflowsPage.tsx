@@ -13,7 +13,7 @@ export const WorkflowsPage: React.FC<{
   onUpdate: (id: string, payload: Partial<WorkflowDto>) => Promise<WorkflowDto>;
   onDuplicate: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
-  onRun: (id: string, input: Record<string, unknown>, async?: boolean) => Promise<void>;
+  onRun: (id: string, input: Record<string, unknown>, async?: boolean, workflowObj?: WorkflowDto) => Promise<void>;
 }> = ({ workflows, tools, agents, onCreate, onUpdate, onDuplicate, onDelete, onRun }) => {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<WorkflowDto | 'new' | null>(null);
@@ -42,7 +42,7 @@ export const WorkflowsPage: React.FC<{
     setRunningId(runModalWf.id);
     setRunError(null);
     try {
-      await onRun(runModalWf.id, parsed, runAsync);
+      await onRun(runModalWf.id, parsed, runAsync, runModalWf);
       setRunModalWf(null);
     } catch (e) {
       setRunError(e instanceof Error ? e.message : 'Execution failed to start');
@@ -61,8 +61,8 @@ export const WorkflowsPage: React.FC<{
           const saved = existingId ? await onUpdate(existingId, payload) : await onCreate(payload);
           return saved;
         }}
-        onRun={async (id, input) => {
-          await onRun(id, input);
+        onRun={async (id, input, wfObj) => {
+          await onRun(id, input, false, wfObj);
         }}
         onClose={() => setEditing(null)}
       />
@@ -205,7 +205,7 @@ export const WorkflowsPage: React.FC<{
                 onChange={(e) => setRunAsync(e.target.checked)}
                 className="rounded border-zinc-400 text-blue-600 focus:ring-blue-500"
               />
-              Run asynchronously in background thread pool (live-polled in Executions)
+              Run asynchronously (supported on Spring Boot backend)
             </label>
             {runError && (
               <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">

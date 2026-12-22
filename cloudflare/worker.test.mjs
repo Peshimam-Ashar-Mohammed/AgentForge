@@ -319,4 +319,28 @@ describe('AgentForge Cloudflare Worker — Real AI & Tool Execution', () => {
     assert.equal(okBody.model, 'llama-3.3-70b-versatile');
     assert.equal(JSON.stringify(okBody).includes('sk-byok-secret'), false);
   });
+
+  it('runs a custom workflow on a fresh isolate using client-supplied workflow definition (no Workflow not found)', async () => {
+    const customWf = {
+      id: 'wf-from-other-isolate',
+      name: 'New Workflow',
+      steps: [
+        { id: 'log_step', name: 'Log Custom', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'Repo: {{input.repo_url}}', level: 'INFO', tag: 'custom' }, maxRetries: 0 },
+      ],
+    };
+    const req = new Request('https://agentforge.test/api/v1/workflows/wf-from-other-isolate/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        input: { repo_url: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter' },
+        workflow: customWf,
+      }),
+    });
+    const res = await worker.fetch(req, {});
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.status, 'COMPLETED');
+    assert.ok(body._detail?.steps?.length === 1);
+    assert.match(body._detail.steps[0].outputJson, /Filza-Interpreter/);
+  });
 });

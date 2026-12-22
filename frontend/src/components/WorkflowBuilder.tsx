@@ -31,7 +31,7 @@ export const WorkflowBuilder: React.FC<{
   tools: ToolDefinition[];
   agents: AgentDto[];
   onSave: (payload: Partial<WorkflowDto>, existingId?: string) => Promise<WorkflowDto>;
-  onRun: (workflowId: string, input: Record<string, unknown>) => Promise<void>;
+  onRun: (workflowId: string, input: Record<string, unknown>, workflowObj?: WorkflowDto) => Promise<void>;
   onClose: () => void;
 }> = ({ workflow, tools, agents, onSave, onRun, onClose }) => {
   const [name, setName] = useState(workflow?.name || 'New Workflow');
@@ -102,7 +102,14 @@ export const WorkflowBuilder: React.FC<{
   const moveStep = (idx: number, dir: -1 | 1) => {
     const target = idx + dir;
     if (target < 0 || target >= steps.length) return;
-    const next = [...steps];
+    let base = steps;
+    try {
+      const parsed = JSON.parse(configDraft || '{}');
+      base = steps.map((s, i) => (i === selectedIdx ? { ...s, config: parsed } : s));
+    } catch {
+      // keep existing step config if draft JSON is temporarily incomplete
+    }
+    const next = [...base];
     [next[idx], next[target]] = [next[target], next[idx]];
     setSteps(next);
     selectStep(target, next);
@@ -159,7 +166,7 @@ export const WorkflowBuilder: React.FC<{
     try {
       const saved = await onSave(payload, savedId);
       setSavedId(saved.id);
-      await onRun(saved.id, (payload.defaultInput || {}) as Record<string, unknown>);
+      await onRun(saved.id, (payload.defaultInput || {}) as Record<string, unknown>, saved);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Run failed');
     } finally {

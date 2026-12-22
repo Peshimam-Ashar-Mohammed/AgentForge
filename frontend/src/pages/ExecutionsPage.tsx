@@ -120,7 +120,7 @@ export const ExecutionsPage: React.FC<{
   const handleDecision = async (approvalId: string, approved: boolean) => {
     setActing(true);
     try {
-      await api.decideApproval(approvalId, approved, decisionNote);
+      await api.decideApproval(approvalId, approved, decisionNote, detail || undefined);
       setDecisionNote('');
       await onRefresh();
       if (selectedExecutionId) await loadDetail(selectedExecutionId);

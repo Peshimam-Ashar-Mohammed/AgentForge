@@ -87,7 +87,23 @@ export default function App() {
         api.getSettings(),
         api.getAuditLogs(),
       ]);
-      setOverview(ov);
+      const completedCount = exs.filter((e) => e.status === 'COMPLETED' || e.status === 'COMPLETED_MOCK').length;
+      const failedCount = exs.filter((e) => e.status === 'FAILED').length;
+      const runningCount = exs.filter((e) => e.status === 'RUNNING').length;
+      const totalTok = exs.reduce((s, e) => s + (e.totalTokens || 0), 0);
+      const avgDur = exs.length ? Math.round(exs.reduce((s, e) => s + (e.totalDurationMs || 0), 0) / exs.length) : 0;
+      setOverview({
+        ...ov,
+        workflowCount: wfs.length,
+        agentCount: ags.length,
+        executionCount: exs.length,
+        completedExecutions: completedCount,
+        failedExecutions: failedCount,
+        runningExecutions: runningCount,
+        totalTokensUsed: totalTok,
+        avgDurationMs: avgDur,
+        recentExecutions: exs.slice(0, 8),
+      });
       setWorkflows(wfs);
       setAgents(ags);
       setTools(tls);
@@ -129,8 +145,9 @@ export default function App() {
     if (executionId) setSelectedExecutionId(executionId);
   };
 
-  const handleRunWorkflow = async (id: string, input: Record<string, unknown>, async = false) => {
-    const exec = await api.runWorkflow(id, input, async);
+  const handleRunWorkflow = async (id: string, input: Record<string, unknown>, async = false, wfObj?: WorkflowDto) => {
+    const resolvedWf = wfObj || workflows.find((w) => w.id === id);
+    const exec = await api.runWorkflow(id, input, async, resolvedWf);
     await refreshAll();
     setSelectedExecutionId(exec.id);
     setActiveTab('executions');
