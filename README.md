@@ -106,3 +106,21 @@ cd frontend && npm test && npm run build
 - **Explicit `CONDITION` branching nodes**: adds safe `On True` / `On False` routing without introducing unrestricted scripting or complex DAG cycles.
 - **JSON step definitions in PostgreSQL**: simplifies schema evolution and visual builder saves while keeping strong execution step/tool-call relational tables for auditing and querying.
 - **Synchronous default run option**: UI runs return finished/paused execution state immediately for snappy local demos while the engine also supports `async: true` via its bounded thread pool.
+
+## Cloudflare Workers Free-Tier Deployment
+
+AgentForge includes [wrangler.jsonc](wrangler.jsonc) and [cloudflare/worker.js](cloudflare/worker.js) configured strictly for the **Cloudflare Workers Free Tier** (no paid Containers, KV, D1, or R2 add-ons):
+
+- **Static assets (`frontend/dist`)** are served free via Workers Static Assets (`run_worker_first: ["/api/*"]`, so page/asset requests bypass the Worker script).
+- **Edge API adapter (`cloudflare/worker.js`)** handles `/api/v1/*`:
+  - If `BACKEND_ORIGIN` is configured (secret/env var pointing to a deployed Java 21 Spring Boot + PostgreSQL server), requests transparently proxy to the real backend.
+  - Otherwise, it runs a lightweight, free-tier in-memory demo API (safe math parser, live GitHub API with fallback, conditional branching, human approval gates, and structured reports).
+
+```powershell
+# Deploy from local terminal (free tier)
+cd frontend && npm run build && cd ..
+npx wrangler login
+npx wrangler deploy
+```
+
+A manual GitHub Actions workflow is also included at [.github/workflows/deploy-cloudflare.yml](.github/workflows/deploy-cloudflare.yml) (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` repo secrets required).
