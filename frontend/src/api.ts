@@ -1,3 +1,4 @@
+import { buildByokHeaders, type ByokConfig } from './byok';
 import type {
   AgentDto,
   ApprovalRequest,
@@ -30,6 +31,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    ...buildByokHeaders(),
     ...((options.headers as Record<string, string>) || {}),
   };
   if (token) {
@@ -116,4 +118,12 @@ export const api = {
 
   getSettings: () => request<SettingsData>('/settings'),
   getAuditLogs: () => request<AuditLogEntry[]>('/settings/audit-logs'),
+  testLlmConnection: (override?: ByokConfig) =>
+    request<{ ok: boolean; provider?: string; model?: string; latencyMs?: number; reply?: string; error?: string }>(
+      '/settings/test-llm',
+      {
+        method: 'POST',
+        headers: override ? buildByokHeaders(override) : undefined,
+      }
+    ),
 };

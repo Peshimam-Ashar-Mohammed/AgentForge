@@ -281,4 +281,42 @@ describe('AgentForge Cloudflare Worker — Real AI & Tool Execution', () => {
     assert.equal(evalCondition('{{input.stars}} >= 1000', { stars: 1500 }, {}), true);
     assert.equal(evalCondition('{{input.stars}} >= 1000', { stars: 25 }, {}), false);
   });
+
+  it('supports BYOK headers, validates SSRF on base URL, and tests connection without exposing keys', async () => {
+    // Reject unsafe non-HTTPS / private base URL
+    const badReq = new Request('https://agentforge.test/api/v1/settings/test-llm', {
+      method: 'POST',
+      headers: {
+        'X-AgentForge-LLM-Api-Key': 'sk-byok-secret',
+        'X-AgentForge-LLM-Base-Url': 'http://127.0.0.1:8080/v1',
+      },
+    });
+    const badRes = await worker.fetch(badReq, {});
+    assert.equal(badRes.status, 400);
+
+    // Valid BYOK test-llm request calls upstream and never echoes key
+    globalThis.fetch = async (url, init) => {
+      assert.equal(String(url), 'https://api.groq.com/openai/v1/chat/completions');
+      assert.equal(init.headers.Authorization, 'Bearer sk-byok-secret');
+      return jsonResponse({
+        model: 'llama-3.3-70b-versatile',
+        choices: [{ message: { content: 'OK' } }],
+        usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+      });
+    };
+    const okReq = new Request('https://agentforge.test/api/v1/settings/test-llm', {
+      method: 'POST',
+      headers: {
+        'X-AgentForge-LLM-Api-Key': 'sk-byok-secret',
+        'X-AgentForge-LLM-Base-Url': 'https://api.groq.com/openai/v1',
+        'X-AgentForge-LLM-Model': 'llama-3.3-70b-versatile',
+      },
+    });
+    const okRes = await worker.fetch(okReq, {});
+    const okBody = await okRes.json();
+    assert.equal(okRes.status, 200);
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.model, 'llama-3.3-70b-versatile');
+    assert.equal(JSON.stringify(okBody).includes('sk-byok-secret'), false);
+  });
 });

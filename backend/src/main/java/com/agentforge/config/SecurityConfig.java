@@ -55,7 +55,12 @@ public class SecurityConfig {
         CorsConfiguration cfg = new CorsConfiguration();
         cfg.setAllowedOrigins(properties.getCors().getAllowedOriginList());
         cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        cfg.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept"));
+        cfg.setAllowedHeaders(List.of(
+                "Authorization", "Content-Type", "Accept",
+                "X-AgentForge-LLM-Provider", "X-AgentForge-LLM-Base-Url",
+                "X-AgentForge-LLM-Api-Key", "X-AgentForge-LLM-Model",
+                "X-AgentForge-GitHub-Token"
+        ));
         cfg.setAllowCredentials(true);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", cfg);

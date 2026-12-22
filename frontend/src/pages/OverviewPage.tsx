@@ -73,7 +73,7 @@ export const OverviewPage: React.FC<{
             </span>
           </div>
           <button onClick={() => onNavigate('settings')} className="text-xs font-medium text-amber-700 dark:text-amber-300 hover:underline shrink-0">
-            View setup
+            Add API Key in Settings
           </button>
         </div>
       )}

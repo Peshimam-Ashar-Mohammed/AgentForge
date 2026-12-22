@@ -575,6 +575,58 @@ export function resolveLlmConfig(env = {}) {
   return { mode: 'mock', configuredMode, providerName: 'mock-edge', model: 'mock-edge-v1', baseUrl, apiKey: '', hasApiKey: false, timeoutSeconds, isMock: true };
 }
 
+export function validateLlmBaseUrl(rawUrl) {
+  const u = new URL(String(rawUrl || 'https://api.openai.com/v1').trim());
+  const host = u.hostname.toLowerCase();
+  if (u.protocol !== 'https:') {
+    throw new Error('BYOK LLM Base URL must use HTTPS.');
+  }
+  if (u.username || u.password) {
+    throw new Error('LLM Base URL must not contain credentials.');
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === 'metadata.google.internal' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    throw new Error(`Blocked unsafe LLM Base URL host: ${host}`);
+  }
+  return u.toString().replace(/\/+$/, '');
+}
+
+function withByokEnv(request, baseEnv = {}) {
+  const apiKey = request.headers.get('X-AgentForge-LLM-Api-Key');
+  const baseUrl = request.headers.get('X-AgentForge-LLM-Base-Url');
+  const model = request.headers.get('X-AgentForge-LLM-Model');
+  const provider = request.headers.get('X-AgentForge-LLM-Provider');
+  const ghToken = request.headers.get('X-AgentForge-GitHub-Token');
+
+  const merged = { ...baseEnv };
+  if (apiKey && apiKey.trim()) {
+    merged.LLM_API_KEY = apiKey.trim();
+    merged.LLM_PROVIDER = provider && provider.trim() ? provider.trim() : 'openai';
+    if (baseUrl && baseUrl.trim()) {
+      merged.LLM_BASE_URL = validateLlmBaseUrl(baseUrl.trim());
+    }
+    if (model && model.trim()) {
+      merged.LLM_MODEL = model.trim();
+    }
+  } else if (provider && provider.trim().toLowerCase() === 'mock') {
+    merged.LLM_PROVIDER = 'mock';
+  }
+  if (ghToken && ghToken.trim()) {
+    merged.GITHUB_TOKEN = ghToken.trim();
+  }
+  return merged;
+}
+
 function buildOpenAiTools(toolDefs) {
   return (toolDefs || []).map((t) => {
     const properties = {};
@@ -1393,7 +1445,13 @@ export default {
     const path = url.pathname.slice('/api/v1'.length);
     const method = request.method;
     const state = getState();
-    const llmCfg = resolveLlmConfig(env);
+    let effectiveEnv;
+    try {
+      effectiveEnv = withByokEnv(request, env);
+    } catch (e) {
+      return json({ message: String(e.message || e) }, 400);
+    }
+    const llmCfg = resolveLlmConfig(effectiveEnv);
 
     try {
       // Auth
@@ -1472,7 +1530,7 @@ export default {
         if (sub === '/run' && method === 'POST') {
           const body = await request.json().catch(() => ({}));
           const input = body.input && Object.keys(body.input).length ? body.input : (wf.defaultInput || {});
-          const exec = await runWorkflow(state, wf, input, 'admin@agentforge.local', env);
+          const exec = await runWorkflow(state, wf, input, 'admin@agentforge.local', effectiveEnv);
           return json(exec);
         }
       }
@@ -1511,7 +1569,7 @@ export default {
         }
         if (sub === '/execute' && method === 'POST') {
           const args = await request.json().catch(() => ({}));
-          return json(await execTool(name, args, env));
+          return json(await execTool(name, args, effectiveEnv));
         }
       }
 
@@ -1545,7 +1603,7 @@ export default {
         if (sub === '/rerun' && method === 'POST') {
           const wf = state.workflows.find((w) => w.id === exec.workflowId);
           if (!wf) return json({ message: 'Original workflow missing' }, 404);
-          return json(await runWorkflow(state, wf, JSON.parse(exec.inputJson || '{}'), 'admin@agentforge.local', env));
+          return json(await runWorkflow(state, wf, JSON.parse(exec.inputJson || '{}'), 'admin@agentforge.local', effectiveEnv));
         }
       }
 
@@ -1573,10 +1631,38 @@ export default {
           } else {
             if (es) { es.status = 'COMPLETED'; es.outputJson = JSON.stringify({ approved: true }); es.finishedAt = nowIso(); }
             state.auditLogs.unshift({ id: uid(), actor: 'admin@agentforge.local', action: 'APPROVAL_GRANTED', resourceType: 'WORKFLOW_EXECUTION', resourceId: exec.id, detailsJson: '{}', createdAt: nowIso() });
-            await continueLoop(state, exec, wf, exec.currentStepIndex + 1, env);
+            await continueLoop(state, exec, wf, exec.currentStepIndex + 1, effectiveEnv);
           }
         }
         return json({ approval: a, execution: exec });
+      }
+
+      // Live LLM connection test (accepts BYOK headers or server secrets, never returns key)
+      if (path === '/settings/test-llm' && method === 'POST') {
+        if (llmCfg.mode === 'error') {
+          return json({ ok: false, error: llmCfg.error }, 400);
+        }
+        if (llmCfg.isMock) {
+          return json({ ok: false, error: 'No real LLM API key provided. Enter your API key above or select a preset.' }, 400);
+        }
+        const t0 = Date.now();
+        try {
+          const resp = await callOpenAiCompatible({
+            config: { ...llmCfg, timeoutSeconds: Math.min(llmCfg.timeoutSeconds, 20) },
+            systemPrompt: 'Respond with exactly: OK',
+            messages: [{ role: 'user', content: 'Connection check' }],
+            maxTokens: 16,
+          });
+          return json({
+            ok: true,
+            provider: resp.provider,
+            model: resp.model,
+            latencyMs: Date.now() - t0,
+            reply: resp.content.slice(0, 80),
+          });
+        } catch (err) {
+          return json({ ok: false, error: String(err.message || err), latencyMs: Date.now() - t0 }, 400);
+        }
       }
 
       // Settings (never exposes secret values)
@@ -1597,7 +1683,7 @@ export default {
             ssrfProtection: true,
             shellExecutionPermitted: false,
             arbitraryCodeExecutionPermitted: false,
-            githubTokenConfigured: Boolean(env.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim()),
+            githubTokenConfigured: Boolean(effectiveEnv.GITHUB_TOKEN && String(effectiveEnv.GITHUB_TOKEN).trim()),
             githubMockFallbackEnabled: false,
           },
           executionDefaults: { defaultMaxSteps: 8, defaultMaxDurationSeconds: 90, defaultTokenBudget: 16000 },

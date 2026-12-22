@@ -332,6 +332,7 @@ export default function App() {
               auditLogs={auditLogs}
               theme={theme}
               onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              onConfigChanged={refreshAll}
             />
           )}
         </main>

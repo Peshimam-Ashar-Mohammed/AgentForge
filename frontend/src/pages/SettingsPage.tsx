@@ -1,5 +1,14 @@
-import React from 'react';
-import { Lock, Moon, Shield, Sun } from 'lucide-react';
+import React, { useState } from 'react';
+import { CheckCircle2, Eye, EyeOff, KeyRound, Lock, Moon, Shield, Sun, Trash2, Zap } from 'lucide-react';
+import { api } from '../api';
+import {
+  clearByokConfig,
+  DEFAULT_BYOK,
+  LLM_PRESETS,
+  loadByokConfig,
+  saveByokConfig,
+  type ByokConfig,
+} from '../byok';
 import type { AuditLogEntry, SettingsData } from '../types';
 
 export const SettingsPage: React.FC<{
@@ -7,8 +16,63 @@ export const SettingsPage: React.FC<{
   auditLogs: AuditLogEntry[];
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
-}> = ({ settings, auditLogs, theme, onToggleTheme }) => {
+  onConfigChanged: () => Promise<void>;
+}> = ({ settings, auditLogs, theme, onToggleTheme, onConfigChanged }) => {
+  const [byok, setByok] = useState<ByokConfig>(() => loadByokConfig());
+  const [showKey, setShowKey] = useState(false);
+  const [showGhToken, setShowGhToken] = useState(false);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
   if (!settings) return null;
+
+  const applyPreset = (preset: (typeof LLM_PRESETS)[number]) => {
+    setByok((prev) => ({
+      ...prev,
+      provider: 'openai',
+      baseUrl: preset.baseUrl,
+      model: preset.model,
+    }));
+    setTestResult(null);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    saveByokConfig(byok);
+    setSavedMsg('Saved locally in your browser.');
+    setTimeout(() => setSavedMsg(null), 2500);
+    await onConfigChanged();
+  };
+
+  const handleClear = async () => {
+    clearByokConfig();
+    setByok({ ...DEFAULT_BYOK });
+    setTestResult(null);
+    setSavedMsg('Cleared saved browser keys.');
+    setTimeout(() => setSavedMsg(null), 2500);
+    await onConfigChanged();
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await api.testLlmConnection(byok);
+      if (res.ok) {
+        setTestResult({
+          ok: true,
+          message: `Connected to ${res.model} (${res.latencyMs} ms). Reply: "${res.reply || 'OK'}"`,
+        });
+      } else {
+        setTestResult({ ok: false, message: res.error || 'Connection test failed.' });
+      }
+    } catch (err) {
+      setTestResult({ ok: false, message: err instanceof Error ? err.message : 'Connection test failed.' });
+    } finally {
+      setTesting(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -16,7 +80,7 @@ export const SettingsPage: React.FC<{
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">Settings</h2>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Non-secret runtime configuration, security posture, LLM adapter status, and audit trail.
+            Configure your own API key right in the browser — no Cloudflare dashboard edits needed.
           </p>
         </div>
         <button onClick={onToggleTheme} className="btn-secondary text-xs">
@@ -25,10 +89,158 @@ export const SettingsPage: React.FC<{
         </button>
       </div>
 
+      {/* BYOK Card */}
+      <form onSubmit={handleSave} className="panel p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+          <div>
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+              <KeyRound className="h-3.5 w-3.5 text-blue-500" /> Your AI API Key (BYOK — No Server Setup Required)
+            </h3>
+            <p className="text-[11px] text-zinc-500 mt-1">
+              Stored only in your browser&apos;s <code className="font-mono">localStorage</code> and sent per-request over HTTPS. Never persisted in server databases, responses, or audit logs.
+            </p>
+          </div>
+          {settings.llm.apiKeyConfigured && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-600 dark:text-emerald-400 shrink-0">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Key active
+            </span>
+          )}
+        </div>
+
+        <div>
+          <div className="text-[11px] font-medium text-zinc-500 mb-1.5">Quick Presets</div>
+          <div className="flex flex-wrap gap-1.5">
+            {LLM_PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => applyPreset(p)}
+                className={`px-2.5 py-1 rounded border text-xs transition-colors ${
+                  byok.baseUrl === p.baseUrl
+                    ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                    : 'border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label className="label">Provider Mode</label>
+            <select
+              className="input-field text-xs"
+              value={byok.provider}
+              onChange={(e) => setByok({ ...byok, provider: e.target.value as ByokConfig['provider'] })}
+            >
+              <option value="auto">Auto (use key if set, else mock)</option>
+              <option value="openai">OpenAI-compatible (strict — fail if missing)</option>
+              <option value="mock">Mock mode (offline testing)</option>
+            </select>
+          </div>
+          <div>
+            <label className="label">Model Name</label>
+            <input
+              className="input-field font-mono text-xs"
+              value={byok.model}
+              onChange={(e) => setByok({ ...byok, model: e.target.value })}
+              placeholder="llama-3.3-70b-versatile"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="label">API Base URL (HTTPS, OpenAI-compatible)</label>
+          <input
+            className="input-field font-mono text-xs"
+            value={byok.baseUrl}
+            onChange={(e) => setByok({ ...byok, baseUrl: e.target.value })}
+            placeholder="https://api.groq.com/openai/v1"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label className="label">LLM API Key</label>
+            <div className="relative">
+              <input
+                type={showKey ? 'text' : 'password'}
+                className="input-field font-mono text-xs pr-9"
+                value={byok.apiKey}
+                onChange={(e) => setByok({ ...byok, apiKey: e.target.value })}
+                placeholder="gsk_... / sk-..."
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                onClick={() => setShowKey((s) => !s)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200"
+                title={showKey ? 'Hide key' : 'Show key'}
+              >
+                {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="label">GitHub Token (optional — avoids rate limits)</label>
+            <div className="relative">
+              <input
+                type={showGhToken ? 'text' : 'password'}
+                className="input-field font-mono text-xs pr-9"
+                value={byok.githubToken}
+                onChange={(e) => setByok({ ...byok, githubToken: e.target.value })}
+                placeholder="ghp_... (read-only public repo scope)"
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                onClick={() => setShowGhToken((s) => !s)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200"
+                title={showGhToken ? 'Hide token' : 'Show token'}
+              >
+                {showGhToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {testResult && (
+          <div
+            className={`rounded border px-3 py-2 text-xs font-mono ${
+              testResult.ok
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-red-400/50 bg-red-500/10 text-red-700 dark:text-red-300'
+            }`}
+          >
+            {testResult.message}
+          </div>
+        )}
+
+        {savedMsg && (
+          <div className="text-xs text-emerald-600 dark:text-emerald-400">{savedMsg}</div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+          <button type="button" onClick={handleClear} className="btn-secondary text-xs">
+            <Trash2 className="h-3.5 w-3.5" /> Clear Saved Keys
+          </button>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={handleTest} disabled={testing} className="btn-secondary text-xs">
+              <Zap className="h-3.5 w-3.5" /> {testing ? 'Testing...' : 'Test Connection'}
+            </button>
+            <button type="submit" className="btn-primary text-xs">
+              Save API Key
+            </button>
+          </div>
+        </div>
+      </form>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="panel p-4 space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
-            <Lock className="h-3.5 w-3.5" /> LLM Provider Adapter
+            <Lock className="h-3.5 w-3.5" /> Active Runtime Provider
           </h3>
           <dl className="grid grid-cols-2 gap-y-2.5 text-xs">
             <dt className="text-zinc-500">Configured mode</dt>
@@ -47,17 +259,6 @@ export const SettingsPage: React.FC<{
           {settings.llm.error && (
             <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono">
               {settings.llm.error}
-            </div>
-          )}
-          {!settings.llm.apiKeyConfigured && (
-            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 text-[11px] text-zinc-500 space-y-1">
-              <div className="font-medium text-zinc-700 dark:text-zinc-300">Enable a real OpenAI-compatible LLM (server-side secrets only):</div>
-              <pre className="code-block text-[10px] p-2">
-{`# Cloudflare Workers:
-npx wrangler secret put LLM_API_KEY
-npx wrangler secret put LLM_BASE_URL   # e.g. https://api.groq.com/openai/v1
-npx wrangler secret put LLM_MODEL      # e.g. llama-3.3-70b-versatile`}
-              </pre>
             </div>
           )}
         </div>
