@@ -79,8 +79,15 @@ const TOOLS = [
   },
 ];
 
-// Per-isolate demo state (reset on cold start; connect BACKEND_ORIGIN for PostgreSQL persistence)
-const state = createSeedState();
+// Per-isolate demo state initialized lazily inside fetch() (Workers disallow RNG/Date I/O in global scope)
+let state = null;
+
+function getState() {
+  if (!state) {
+    state = createSeedState();
+  }
+  return state;
+}
 
 function uid() {
   return crypto.randomUUID();
@@ -612,6 +619,7 @@ async function continueLoop(exec, wf, startIdx) {
 
 export default {
   async fetch(request, env) {
+    const state = getState();
     const url = new URL(request.url);
 
     // Optional transparent proxy to the real Java 21 Spring Boot backend
