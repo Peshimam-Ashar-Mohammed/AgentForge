@@ -24,6 +24,7 @@ import type {
   ToolResult,
   WorkflowDto,
   WorkflowExecution,
+  WorkflowTemplate,
 } from './types';
 
 const TOKEN_KEY = 'agentforge_token';
@@ -85,6 +86,13 @@ export const api = {
   me: () => request<AuthUser>('/auth/me'),
 
   overview: () => request<OverviewData>('/overview'),
+  health: () => request<{ status: string; version: string; toolsRegistered: number; llmMode: string }>('/health'),
+  listTemplates: () => request<WorkflowTemplate[]>('/templates').catch(() => [] as WorkflowTemplate[]),
+  validateWorkflow: (payload: Partial<WorkflowDto>) =>
+    request<{ valid: boolean; errors: string[] }>('/workflows/validate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   listWorkflows: async () => mergeWorkflows(await request<WorkflowDto[]>('/workflows')),
   createWorkflow: async (payload: Partial<WorkflowDto>) => {

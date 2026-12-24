@@ -1,25 +1,32 @@
-# AgentForge
+# AgentForge v2.0
 
-Production-minded AI workflow orchestration platform built with **Java 21, Spring Boot 3.4, PostgreSQL, Flyway, React, TypeScript, and Vite**.
+Production-minded AI workflow orchestration platform built with **Java 21, Spring Boot 3.4, PostgreSQL, Flyway, React, TypeScript, Vite, and a modular Cloudflare Workers edge runtime**.
 
-AgentForge lets engineers construct sequential AI workflows, configure bounded autonomous agents, invoke schema-validated tools, pause runs for human approval, and inspect complete execution timelines — with zero external API keys required to launch locally.
+AgentForge lets engineers construct sequential and branching AI workflows, configure bounded autonomous agents, invoke schema-validated tools, pause runs for human approval, render Markdown AI reports, and inspect complete execution timelines — with zero paid add-ons required to run locally or on Cloudflare Workers Free Tier.
 
 ## Architecture
 
 ```
-React + TypeScript + Vite (UI)
-          │  REST + JWT (/api/v1)
+React + TypeScript + Vite (UI + Templates + Prompt Library + Markdown Viewer)
+          │  REST (/api/v1) + X-Request-Id
+          ▼
+Cloudflare Workers Free Tier (cloudflare/worker.js + cloudflare/src/*)
+  ├── security.js  (secret redaction, SSRF guard, <untrusted_data> framing, headers)
+  ├── github.js    (branch discovery, raw CDN first, 10-min cache, diagnostic)
+  ├── llm.js       (OpenAI-compatible /chat/completions + native tool_calls + backoff)
+  ├── tools.js     (16 registered tools with permissions & timeouts)
+  ├── engine.js    (cycle-checked validation, interpolation, bounded agent loop)
+  └── seeds.js     (2 agents, 3 workflows, 7 reusable workflow templates)
+          │  Optional BACKEND_ORIGIN proxy
           ▼
 Spring Boot 3.4 Backend (Java 21)
- ├── Security Layer (JWT auth, RBAC, BCrypt, AuditLog, SSRF guard)
- ├── WorkflowExecutionEngine (sequential steps, retries, template interpolation, pause/resume)
- ├── AgentExecutor (bounded loop: maxSteps, timeout, maxRetries, tokenBudget, loop detection)
- ├── ToolRegistry (calculator, datetime, http_get, github_repo, text_json, workflow_log)
- └── LlmProviderRouter (MockLlmProvider | OpenAiCompatibleLlmProvider)
-          │  Spring Data JPA + Flyway
-          ▼
-PostgreSQL 16 (production / Docker Compose) | H2 PG-mode (`local` / `test` profiles)
+  ├── Security Layer (JWT auth, RBAC, BCrypt, AuditLog, SSRF guard)
+  ├── WorkflowExecutionEngine & AgentExecutor (bounded loop)
+  ├── ToolRegistry & LlmProviderRouter (Mock | OpenAI-compatible)
+  └── PostgreSQL 16 (production / Docker Compose) | H2 PG-mode (`local` / `test`)
 ```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md), [API.md](API.md), [SECURITY.md](SECURITY.md), [DEPLOYMENT.md](DEPLOYMENT.md), [PRODUCTION_READINESS_AUDIT.md](PRODUCTION_READINESS_AUDIT.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [BUILD_STATUS.md](BUILD_STATUS.md).
 
 ## Quick Start
 
@@ -95,10 +102,13 @@ API keys are never returned by backend endpoints or written to logs.
 ## Running Tests
 
 ```bash
-# Backend unit + Spring Boot integration tests (17 tests)
+# Cloudflare Worker runtime + security + GitHub + validation tests (10 tests)
+node --test cloudflare/worker.test.mjs
+
+# Backend unit + Spring Boot integration tests (19 tests)
 cd backend && mvn -B test
 
-# Frontend component tests & production build (4 tests)
+# Frontend component tests & production build (9 tests)
 cd frontend && npm test && npm run build
 ```
 
@@ -109,12 +119,14 @@ cd frontend && npm test && npm run build
 
 ## Cloudflare Workers Free-Tier Deployment
 
-AgentForge includes [wrangler.jsonc](wrangler.jsonc) and [cloudflare/worker.js](cloudflare/worker.js) configured strictly for the **Cloudflare Workers Free Tier** (no paid Containers, KV, D1, or R2 add-ons):
+AgentForge includes [wrangler.jsonc](wrangler.jsonc), [cloudflare/worker.js](cloudflare/worker.js), and modular runtime handlers under `cloudflare/src/` configured strictly for the **Cloudflare Workers Free Tier** (no paid Containers, KV, D1, or R2 add-ons), with Workers Observability enabled (`"observability": { "enabled": true }`).
 
-- **Static assets (`frontend/dist`)** are served free via Workers Static Assets (`run_worker_first: ["/api/*"]`, so page/asset requests bypass the Worker script).
-- **Edge API adapter (`cloudflare/worker.js`)** handles `/api/v1/*`:
-  - If `BACKEND_ORIGIN` is configured (secret/env var pointing to a deployed Java 21 Spring Boot + PostgreSQL server), requests transparently proxy to the real backend.
-  - Otherwise, it runs a lightweight, free-tier in-memory demo API (safe math parser, live GitHub API with fallback, conditional branching, human approval gates, and structured reports).
+- **Live Deployment**: `https://agentforge.2300030935.workers.dev/`
+- **Health Endpoint**: `GET /health` and `GET /api/v1/health` (returns `version: "2.0.0"`, `toolsRegistered: 16`, `X-Request-Id`)
+- **Static assets (`frontend/dist`)** are served free via Workers Static Assets (`run_worker_first: ["/api/*", "/health"]`).
+- **Edge API (`cloudflare/worker.js`)**:
+  - Proxies transparently to `BACKEND_ORIGIN` when set (Spring Boot + PostgreSQL).
+  - Otherwise runs the full 16-tool edge runtime with OpenAI-compatible LLM support (server secrets or browser BYOK), GitHub CDN-first retrieval + diagnostics, workflow validation, 7 templates, conditional branching, human approval gates, and structured Markdown reports.
 
 ```powershell
 # Deploy from local terminal (free tier)

@@ -116,11 +116,18 @@ export const OverviewPage: React.FC<{
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
         <div className="panel p-4 flex items-center justify-between">
           <div>
-            <div className="text-xs text-zinc-500">Completed / Failed</div>
+            <div className="text-xs text-zinc-500">Success / Failure Rate</div>
             <div className="mt-1 font-mono text-sm font-semibold">
-              <span className="text-emerald-600 dark:text-emerald-400">{data.completedExecutions}</span>
+              <span className="text-emerald-600 dark:text-emerald-400">
+                {data.executionCount > 0 ? Math.round((data.completedExecutions / data.executionCount) * 100) : 0}%
+              </span>
               <span className="text-zinc-400 mx-1.5">/</span>
-              <span className="text-red-600 dark:text-red-400">{data.failedExecutions}</span>
+              <span className="text-red-600 dark:text-red-400">
+                {data.executionCount > 0 ? Math.round((data.failedExecutions / data.executionCount) * 100) : 0}%
+              </span>
+            </div>
+            <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
+              {data.completedExecutions} ok &middot; {data.failedExecutions} failed
             </div>
           </div>
           <Activity className="h-4 w-4 text-zinc-400" />

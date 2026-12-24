@@ -192,6 +192,32 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
+export interface WorkflowTemplate {
+  id: string;
+  category: string;
+  name: string;
+  description: string;
+  defaultInput: Record<string, unknown>;
+  steps: WorkflowStepDef[];
+}
+
+export interface WorkflowVersionSnapshot {
+  version: number;
+  savedAt: string;
+  name: string;
+  description?: string;
+  steps: WorkflowStepDef[];
+  defaultInput: Record<string, unknown>;
+}
+
+export interface SavedPrompt {
+  id: string;
+  title: string;
+  category: string;
+  content: string;
+  updatedAt: string;
+}
+
 export interface SettingsData {
   llm: {
     configuredMode: string;

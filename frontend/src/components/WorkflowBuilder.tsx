@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -6,6 +6,7 @@ import {
   ChevronRight,
   FileText,
   GitFork,
+  History,
   Play,
   Plus,
   Save,
@@ -15,7 +16,8 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { AgentDto, StepType, ToolDefinition, WorkflowDto, WorkflowStepDef } from '../types';
+import { getWorkflowVersions } from '../edgeStore';
+import type { AgentDto, StepType, ToolDefinition, WorkflowDto, WorkflowStepDef, WorkflowVersionSnapshot } from '../types';
 
 const STEP_TYPE_META: Record<StepType, { label: string; icon: React.FC<{ className?: string }>; color: string }> = {
   TOOL_CALL: { label: 'Tool Call', icon: Wrench, color: 'text-blue-600 dark:text-blue-400 border-blue-500/30 bg-blue-500/10' },
@@ -65,6 +67,39 @@ export const WorkflowBuilder: React.FC<{
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedId, setSavedId] = useState<string | undefined>(workflow?.id);
+  const [dirty, setDirty] = useState(false);
+  const [showVersions, setShowVersions] = useState(false);
+  const [versions, setVersions] = useState<WorkflowVersionSnapshot[]>(() =>
+    workflow?.id ? getWorkflowVersions(workflow.id) : []
+  );
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
+  const handleClose = () => {
+    if (dirty && !window.confirm('You have unsaved workflow changes. Discard and leave?')) {
+      return;
+    }
+    onClose();
+  };
+
+  const restoreVersion = (snap: WorkflowVersionSnapshot) => {
+    setName(snap.name);
+    setDescription(snap.description || '');
+    setSteps(snap.steps);
+    setDefaultInputText(JSON.stringify(snap.defaultInput || {}, null, 2));
+    setSelectedIdx(0);
+    setConfigDraft(JSON.stringify(snap.steps[0]?.config || {}, null, 2));
+    setDirty(true);
+    setShowVersions(false);
+  };
 
   const selectStep = (idx: number, currentSteps = steps) => {
     setSelectedIdx(idx);
@@ -72,6 +107,7 @@ export const WorkflowBuilder: React.FC<{
   };
 
   const updateSelected = (patch: Partial<WorkflowStepDef>) => {
+    setDirty(true);
     setSteps((prev) => prev.map((s, i) => (i === selectedIdx ? { ...s, ...patch } : s)));
   };
 
@@ -151,6 +187,8 @@ export const WorkflowBuilder: React.FC<{
     try {
       const saved = await onSave(payload, savedId);
       setSavedId(saved.id);
+      setDirty(false);
+      setVersions(getWorkflowVersions(saved.id));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Save failed');
     } finally {
@@ -198,17 +236,34 @@ export const WorkflowBuilder: React.FC<{
     <div className="space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-zinc-200 dark:border-zinc-800">
         <div className="flex items-center gap-2 min-w-0">
-          <button onClick={onClose} className="btn-secondary px-2 py-1">
+          <button onClick={handleClose} className="btn-secondary px-2 py-1">
             <X className="h-4 w-4" />
           </button>
           <input
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => { setName(e.target.value); setDirty(true); }}
             className="text-base font-semibold bg-transparent border-b border-transparent focus:border-blue-500 focus:outline-none text-zinc-900 dark:text-zinc-100 w-full sm:w-96"
             placeholder="Workflow name"
           />
+          {dirty && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 font-mono text-[10px] text-amber-600 dark:text-amber-400 shrink-0">
+              unsaved
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
+          {savedId && (
+            <button
+              type="button"
+              onClick={() => {
+                setVersions(getWorkflowVersions(savedId));
+                setShowVersions((v) => !v);
+              }}
+              className="btn-secondary text-xs"
+            >
+              <History className="h-3.5 w-3.5" /> History ({versions.length})
+            </button>
+          )}
           <button onClick={handleSave} disabled={saving || running} className="btn-secondary">
             <Save className="h-3.5 w-3.5" />
             {saving ? 'Saving...' : 'Save'}
@@ -223,6 +278,33 @@ export const WorkflowBuilder: React.FC<{
       {error && (
         <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
           {error}
+        </div>
+      )}
+
+      {showVersions && (
+        <div className="panel p-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">Saved Version History</h3>
+            <button onClick={() => setShowVersions(false)} className="text-xs text-zinc-500 hover:text-zinc-200">Close</button>
+          </div>
+          {versions.length === 0 ? (
+            <p className="text-xs text-zinc-500">Save this workflow to start capturing version snapshots.</p>
+          ) : (
+            <div className="divide-y divide-zinc-200 dark:divide-zinc-800 max-h-48 overflow-y-auto">
+              {versions.map((v, i) => (
+                <div key={`${v.version}-${v.savedAt}-${i}`} className="py-2 flex items-center justify-between text-xs">
+                  <div>
+                    <span className="font-mono text-zinc-900 dark:text-zinc-100">v{v.version}</span>
+                    <span className="text-zinc-500 ml-2">{v.steps.length} steps</span>
+                    <span className="text-zinc-400 font-mono text-[11px] ml-2">{new Date(v.savedAt).toLocaleString()}</span>
+                  </div>
+                  <button type="button" onClick={() => restoreVersion(v)} className="btn-secondary px-2 py-0.5 text-[11px]">
+                    Restore
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

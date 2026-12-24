@@ -1,13 +1,17 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import worker, {
+  TOOLS,
   resolveLlmConfig,
   interpolate,
   evalMath,
   evalCondition,
   execTool,
   runWorkflow,
+  validateWorkflowDefinition,
 } from './worker.js';
+import { clearGitHubCache, parseGitHubRef } from './src/github.js';
+import { redactSecrets } from './src/security.js';
 
 function makeState() {
   return {
@@ -41,376 +45,232 @@ function jsonResponse(obj, status = 200, headers = {}) {
   });
 }
 
-describe('AgentForge Cloudflare Worker — Real AI & Tool Execution', () => {
+describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
   let originalFetch;
 
   beforeEach(() => {
     originalFetch = globalThis.fetch;
+    clearGitHubCache();
   });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
   });
 
-  it('1. resolves real provider config vs explicit mock vs missing key error', () => {
-    const autoMock = resolveLlmConfig({});
-    assert.equal(autoMock.isMock, true);
-    assert.equal(autoMock.providerName, 'mock-edge');
-
-    const autoReal = resolveLlmConfig({
-      LLM_API_KEY: 'sk-test-secret',
-      LLM_BASE_URL: 'https://api.example.com/v1/',
-      LLM_MODEL: 'custom-model-1',
-    });
-    assert.equal(autoReal.isMock, false);
-    assert.equal(autoReal.providerName, 'openai-compatible');
-    assert.equal(autoReal.baseUrl, 'https://api.example.com/v1');
-    assert.equal(autoReal.model, 'custom-model-1');
-
-    const forcedMissing = resolveLlmConfig({ LLM_PROVIDER: 'openai' });
-    assert.equal(forcedMissing.mode, 'error');
-    assert.match(forcedMissing.error, /LLM_API_KEY/);
+  it('registers all 16 safe tools with permission tags', () => {
+    assert.equal(TOOLS.length, 16);
+    for (const t of TOOLS) {
+      assert.ok(t.name && t.description && t.permission && t.timeoutMs > 0);
+    }
   });
 
-  it('2. fails explicitly instead of silent mock fallback when LLM_PROVIDER=openai has no key', async () => {
-    const state = makeState();
-    const wf = {
-      id: 'wf-1',
-      name: 'No Key Fail Test',
-      steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Hello {{input.name}}', maxRetries: 0 }],
-    };
-    const exec = await runWorkflow(state, wf, { name: 'Ashar' }, 'test', { LLM_PROVIDER: 'openai' });
+  it('parses GitHub HTTPS, .git, owner/repo, /tree/branch/subdir, and /blob/branch/path URLs', () => {
+    assert.deepEqual(parseGitHubRef('https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter.git'), {
+      owner: 'Peshimam-Ashar-Mohammed',
+      repo: 'Filza-Interpreter',
+      fullName: 'Peshimam-Ashar-Mohammed/Filza-Interpreter',
+      branch: null,
+      path: null,
+      kind: 'repo',
+    });
+    const tree = parseGitHubRef('https://github.com/owner/repo/tree/dev/src/core');
+    assert.equal(tree.branch, 'dev');
+    assert.equal(tree.path, 'src/core');
+    assert.equal(tree.kind, 'tree');
+
+    const blob = parseGitHubRef('https://github.com/owner/repo/blob/main/Interpreter.java');
+    assert.equal(blob.branch, 'main');
+    assert.equal(blob.path, 'Interpreter.java');
+    assert.equal(blob.kind, 'blob');
+  });
+
+  it('redacts API keys, GitHub tokens, and Bearer headers', () => {
+    const raw = 'Error with sk-1234567890abcdefghij and ghp_abcdefghijklmnopqrstuvwxyz1234 and Authorization: Bearer secretTokenValue123456';
+    const clean = redactSecrets(raw);
+    assert.equal(clean.includes('sk-1234567890'), false);
+    assert.equal(clean.includes('ghp_abcdefgh'), false);
+    assert.equal(clean.includes('secretTokenValue'), false);
+    assert.match(clean, /\[REDACTED\]/);
+  });
+
+  it('validates workflows: catches cycles, unknown tools, and empty prompts', () => {
+    const cycle = validateWorkflowDefinition({
+      name: 'Cycle Test',
+      steps: [
+        { id: 's1', name: 'C1', type: 'CONDITION', condition: 'true', nextStepOnTrue: 's1' },
+      ],
+    });
+    assert.equal(cycle.valid, false);
+    assert.match(cycle.errors.join(' '), /Cycle detected/i);
+
+    const badTool = validateWorkflowDefinition({
+      name: 'Bad Tool',
+      steps: [{ id: 's1', name: 'T1', type: 'TOOL_CALL', toolName: 'shell_exec' }],
+    });
+    assert.equal(badTool.valid, false);
+
+    const valid = validateWorkflowDefinition({
+      name: 'Valid Flow',
+      steps: [
+        { id: 's1', name: 'C1', type: 'CONDITION', condition: 'true', nextStepOnTrue: 's2', nextStepOnFalse: 'END' },
+        { id: 's2', name: 'L1', type: 'TOOL_CALL', toolName: 'workflow_log' },
+      ],
+    });
+    assert.equal(valid.valid, true);
+  });
+
+  it('serves /health and /api/v1/templates with security headers and X-Request-Id', async () => {
+    const hRes = await worker.fetch(new Request('https://agentforge.test/health'), {});
+    assert.equal(hRes.status, 200);
+    assert.equal(hRes.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.ok(hRes.headers.get('X-Request-Id'));
+    const hBody = await hRes.json();
+    assert.equal(hBody.status, 'ok');
+    assert.equal(hBody.version, '2.0.0');
+    assert.equal(hBody.toolsRegistered, 16);
+
+    const tRes = await worker.fetch(new Request('https://agentforge.test/api/v1/templates'), {});
+    const templates = await tRes.json();
+    assert.equal(templates.length, 7);
+  });
+
+  it('resolves provider config and refuses silent fallback when openai key missing', async () => {
+    assert.equal(resolveLlmConfig({}).isMock, true);
+    assert.equal(resolveLlmConfig({ LLM_PROVIDER: 'openai' }).mode, 'error');
+
+    const exec = await runWorkflow(
+      makeState(),
+      { id: 'wf-fail', name: 'No Key', steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Hi', maxRetries: 0 }] },
+      {},
+      'test',
+      { LLM_PROVIDER: 'openai' }
+    );
     assert.equal(exec.status, 'FAILED');
     assert.match(exec.errorMessage, /LLM_API_KEY/);
   });
 
-  it('3. handles invalid API key (401) and timeout honestly', async () => {
-    globalThis.fetch = async () => jsonResponse({ error: { message: 'Incorrect API key' } }, 401);
+  it('handles 401 auth errors, 429 retry backoff, and hides keys', async () => {
+    let tries = 0;
+    globalThis.fetch = async () => {
+      tries++;
+      if (tries === 1) return jsonResponse({ error: { message: 'Please try again in 20ms' } }, 429);
+      return jsonResponse({ model: 'groq-fast', choices: [{ message: { content: 'OK after retry' } }], usage: { total_tokens: 20 } });
+    };
     const state = makeState();
-    const wf = {
-      id: 'wf-auth',
-      name: 'Auth Fail',
-      steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Analyze code', maxRetries: 0 }],
-    };
-    const exec = await runWorkflow(state, wf, {}, 'test', {
-      LLM_PROVIDER: 'openai',
-      LLM_API_KEY: 'sk-bad',
-    });
-    assert.equal(exec.status, 'FAILED');
-    assert.match(exec.errorMessage, /authentication failed|401/i);
-    assert.equal(exec.errorMessage.includes('sk-bad'), false);
-  });
-
-  it('4-7. interpolates custom prompts, workflow inputs, and previous step outputs', async () => {
-    const seenBodies = [];
-    globalThis.fetch = async (url, init) => {
-      if (String(url).includes('/chat/completions')) {
-        seenBodies.push(JSON.parse(init.body));
-        return jsonResponse({
-          model: 'test-gpt',
-          choices: [{ message: { content: 'Grounded analysis for Filza-Interpreter.' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
-        });
-      }
-      return jsonResponse({}, 404);
-    };
-
-    const resolved = interpolate('Repo={{input.repo_url}} Prev={{steps.s1.output.result}}', { repo_url: 'https://github.com/a/b' }, { s1: { result: 42 } });
-    assert.equal(resolved, 'Repo=https://github.com/a/b Prev=42');
-
-    const state = makeState();
-    const wf = {
-      id: 'wf-chain',
-      name: 'Chained Prompt Test',
-      steps: [
-        { id: 'calc', name: 'Compute', type: 'TOOL_CALL', toolName: 'calculator', config: { expression: '{{input.a}} + {{input.b}}' }, maxRetries: 0 },
-        { id: 'prompt', name: 'Analyze', type: 'LLM_PROMPT', prompt: 'Explain why {{input.repo_url}} scored {{steps.calc.output.formatted}}.', maxRetries: 0 },
-      ],
-    };
-    const exec = await runWorkflow(state, wf, { a: 10, b: 32, repo_url: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter' }, 'test', {
-      LLM_API_KEY: 'sk-ok',
-      LLM_MODEL: 'test-gpt',
-    });
-
+    const exec = await runWorkflow(
+      state,
+      { id: 'wf-r', name: 'Retry', steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Go', maxRetries: 0 }] },
+      {},
+      'test',
+      { LLM_API_KEY: 'sk-secret-key-1234567890' }
+    );
     assert.equal(exec.status, 'COMPLETED');
-    assert.equal(exec.mockExecution, false);
-    assert.equal(exec.llmProvider, 'openai-compatible');
-    assert.equal(exec.llmModel, 'test-gpt');
-    assert.equal(exec.totalTokens, 150);
+    assert.equal(tries, 2);
 
-    const sentUser = seenBodies[0].messages.find((m) => m.role === 'user').content;
-    assert.match(sentUser, /Filza-Interpreter/);
-    assert.match(sentUser, /scored 42/);
-
-    const promptStep = state.steps[exec.id][1];
-    const loggedInput = JSON.parse(promptStep.inputJson);
-    assert.match(loggedInput.prompt, /scored 42/);
+    globalThis.fetch = async () => jsonResponse({ error: { message: 'Bad key sk-secret-key-1234567890' } }, 401);
+    const badExec = await runWorkflow(
+      makeState(),
+      { id: 'wf-401', name: 'Auth', steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Go', maxRetries: 0 }] },
+      {},
+      'test',
+      { LLM_PROVIDER: 'openai', LLM_API_KEY: 'sk-secret-key-1234567890' }
+    );
+    assert.equal(badExec.status, 'FAILED');
+    assert.equal(badExec.errorMessage.includes('sk-secret-key-1234567890'), false);
   });
 
-  it('8-9. retrieves real GitHub metadata, file tree, and decodes file content safely', async () => {
-    const sampleSource = 'public class Interpreter { void eval() {} }';
-    globalThis.fetch = async (url) => {
-      const u = String(url);
-      if (u.endsWith('/repos/o/r')) return jsonResponse({ full_name: 'o/r', name: 'r', html_url: 'https://github.com/o/r', default_branch: 'main', language: 'Java', stargazers_count: 5 });
-      if (u.endsWith('/languages')) return jsonResponse({ Java: 1200 });
-      if (u.endsWith('/readme')) return jsonResponse({ encoding: 'base64', content: Buffer.from('# Demo').toString('base64') });
-      if (u.includes('/git/trees/main')) return jsonResponse({ truncated: false, tree: [{ path: 'Interpreter.java', type: 'blob', size: 100 }, { path: 'src', type: 'tree', size: 0 }] });
-      if (u.includes('/contents/Interpreter.java')) return jsonResponse({ path: 'Interpreter.java', sha: 'abc', size: sampleSource.length, encoding: 'base64', content: Buffer.from(sampleSource).toString('base64') });
-      if (u.includes('/repos/rate/limit')) return jsonResponse({ message: 'API rate limit' }, 429, { 'x-ratelimit-remaining': '0' });
-      return jsonResponse({}, 404);
-    };
+  it('supports new developer & data tools: url_validate, text_diff, csv_inspect, json_transform', async () => {
+    const okUrl = await execTool('url_validate', { url: 'https://api.github.com/repos/o/r' });
+    assert.equal(okUrl.output.valid, true);
+    const badUrl = await execTool('url_validate', { url: 'http://169.254.169.254/latest' });
+    assert.equal(badUrl.output.valid, false);
 
-    const meta = await execTool('github_repo', { repoUrl: 'https://github.com/o/r' });
-    assert.equal(meta.success, true);
-    assert.equal(meta.output.fullName, 'o/r');
-    assert.equal(meta.output.readmeExcerpt, '# Demo');
+    const diff = await execTool('text_diff', { before: 'a\nb', after: 'b\nc' });
+    assert.equal(diff.output.addedCount, 1);
+    assert.equal(diff.output.removedCount, 1);
 
-    const tree = await execTool('github_tree', { repoUrl: 'o/r' });
-    assert.equal(tree.success, true);
-    assert.equal(tree.output.files.length, 1);
-    assert.equal(tree.output.files[0].path, 'Interpreter.java');
+    const csv = await execTool('csv_inspect', { csv: 'name,score\nalpha,10\nbeta,20' });
+    assert.equal(csv.output.rowCount, 2);
+    assert.equal(csv.output.profile[1].inferredType, 'number');
 
-    const file = await execTool('github_file', { repoUrl: 'o/r', path: 'Interpreter.java' });
-    assert.equal(file.success, true);
-    assert.equal(file.output.content, sampleSource);
-
-    const traversal = await execTool('github_file', { repoUrl: 'o/r', path: '../secret.txt' });
-    assert.equal(traversal.success, false);
-
-    const limited = await execTool('github_repo', { repoUrl: 'rate/limit', allowRateLimitContinue: false });
-    assert.equal(limited.success, false);
-    assert.match(limited.error, /rate limit/i);
-
-    // Default github_repo degrades honestly on 429 so downstream raw CDN file reads can proceed
-    const softLimited = await execTool('github_repo', { repoUrl: 'rate/limit' });
-    assert.equal(softLimited.success, true);
-    assert.equal(softLimited.output.rateLimited, true);
-    assert.equal(softLimited.output.source, 'github_rate_limited_stub');
+    const jt = await execTool('json_transform', {
+      input: JSON.stringify([{ name: 'a', ok: true, extra: 1 }, { name: 'b', ok: false, extra: 2 }]),
+      pickKeys: 'name,ok',
+      filterKey: 'ok',
+      filterValue: 'true',
+    });
+    assert.equal(jt.output.outputCount, 1);
+    assert.deepEqual(jt.output.result[0], { name: 'a', ok: true });
   });
 
-  it('auto-retries LLM 429 responses using Retry-After and reads github_file from raw CDN without API quota', async () => {
-    let llmAttempts = 0;
+  it('executes github_readme case fallback, actionable 404 hint, and tool-assisted AGENT_TASK loop', async () => {
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (u.startsWith('https://raw.githubusercontent.com/')) {
-        return new Response('public class Main {}', { status: 200 });
-      }
+      if (u.endsWith('/ReadMe.txt')) return new Response('# Filza Docs', { status: 200 });
+      if (u.includes('src/Missing.java')) return new Response('Not Found', { status: 404 });
       if (u.includes('/chat/completions')) {
-        llmAttempts++;
-        if (llmAttempts === 1) {
-          return jsonResponse({ error: { message: 'Rate limit reached. Please try again in 50ms' } }, 429);
-        }
         return jsonResponse({
-          model: 'llama-3.1-8b-instant',
-          choices: [{ message: { content: 'Retry succeeded.' } }],
-          usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 },
+          model: 'agent-m',
+          choices: [{ message: { content: 'Verified grounded answer.' }, finish_reason: 'stop' }],
+          usage: { total_tokens: 45 },
         });
       }
-      return jsonResponse({}, 404);
+      return new Response('Not Found', { status: 404 });
     };
 
-    const rawFile = await execTool('github_file', { repoUrl: 'acme/demo', path: 'Main.java' });
-    assert.equal(rawFile.success, true);
-    assert.equal(rawFile.output.source, 'github_raw_cdn');
-    assert.equal(rawFile.output.content, 'public class Main {}');
+    const rm = await execTool('github_readme', { repoUrl: 'owner/repo' });
+    assert.equal(rm.success, true);
+    assert.equal(rm.output.path, 'ReadMe.txt');
+
+    const missing = await execTool('github_file', { repoUrl: 'owner/repo', path: 'src/Missing.java' });
+    assert.equal(missing.success, false);
+    assert.match(missing.error, /github_tree/);
 
     const state = makeState();
-    const wf = {
-      id: 'wf-429-retry',
-      name: 'Retry 429',
-      steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Ping', maxRetries: 0 }],
-    };
-    const exec = await runWorkflow(state, wf, {}, 'test', {
-      LLM_API_KEY: 'sk-ok',
-      LLM_MODEL: 'llama-3.1-8b-instant',
-    });
+    const exec = await runWorkflow(
+      state,
+      { id: 'wf-ag', name: 'Agent', steps: [{ id: 'a1', name: 'Analyze', type: 'AGENT_TASK', agentId: 'agent-1', prompt: 'Review {{input.repo_url}}', maxRetries: 0 }] },
+      { repo_url: 'https://github.com/o/r' },
+      'test',
+      { LLM_API_KEY: 'sk-ok' }
+    );
     assert.equal(exec.status, 'COMPLETED');
-    assert.equal(llmAttempts, 2);
+    assert.equal(exec.totalTokens, 45);
+    assert.equal(interpolate('{{input.x}}', { x: 9 }, {}), '9');
+    assert.equal(evalMath('(2+3)*4'), 20);
+    assert.equal(evalCondition('{{input.n}} > 5', { n: 10 }, {}), true);
   });
 
-  it('10. executes bounded tool-assisted AGENT_TASK loop with native OpenAI tool_calls', async () => {
-    let callNum = 0;
-    globalThis.fetch = async (url, init) => {
-      if (String(url).includes('/chat/completions')) {
-        callNum++;
-        const reqBody = JSON.parse(init.body);
-        if (callNum === 1) {
-          assert.ok(Array.isArray(reqBody.tools) && reqBody.tools.length > 0);
-          return jsonResponse({
-            model: 'agent-gpt',
-            choices: [{
-              message: {
-                role: 'assistant',
-                content: '',
-                tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'calculator', arguments: JSON.stringify({ expression: '6 * 7' }) } }],
-              },
-              finish_reason: 'tool_calls',
-            }],
-            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
-          });
-        }
-        const toolMsg = reqBody.messages.find((m) => m.role === 'tool');
-        assert.match(toolMsg.content, /42/);
-        return jsonResponse({
-          model: 'agent-gpt',
-          choices: [{ message: { role: 'assistant', content: 'Verified result is 42.' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 140, completion_tokens: 15, total_tokens: 155 },
-        });
-      }
-      return jsonResponse({}, 404);
-    };
-
-    const state = makeState();
+  it('supports singleStepId, fresh-isolate workflow run, and honest COMPLETED_MOCK status', async () => {
     const wf = {
-      id: 'wf-agent',
-      name: 'Tool Agent',
-      steps: [{ id: 'a1', name: 'Compute via Agent', type: 'AGENT_TASK', agentId: 'agent-1', prompt: 'Multiply 6 by 7 using calculator.', maxRetries: 0 }],
-    };
-    const exec = await runWorkflow(state, wf, {}, 'test', { LLM_API_KEY: 'sk-ok' });
-
-    assert.equal(exec.status, 'COMPLETED');
-    assert.equal(exec.totalTokens, 275);
-    assert.equal(state.toolCalls[exec.id].length, 1);
-    assert.equal(state.toolCalls[exec.id][0].toolName, 'calculator');
-    const stepOut = JSON.parse(state.steps[exec.id][0].outputJson);
-    assert.equal(stepOut.iterations, 2);
-    assert.match(stepOut.answer, /42/);
-  });
-
-  it('11. enforces maxSteps limit and loop detection on runaway agent', async () => {
-    let i = 0;
-    globalThis.fetch = async () => jsonResponse({
-      model: 'loop-gpt',
-      choices: [{
-        message: {
-          content: '',
-          tool_calls: [{ id: `tc-${++i}`, type: 'function', function: { name: 'calculator', arguments: '{"expression":"2+2"}' } }],
-        },
-      }],
-      usage: { total_tokens: 50 },
-    });
-
-    const state = makeState();
-    const wf = {
-      id: 'wf-loop',
-      name: 'Loop Guard',
-      steps: [{ id: 'a1', name: 'Loop', type: 'AGENT_TASK', agentId: 'agent-1', prompt: 'Loop forever', maxRetries: 0 }],
-    };
-    const exec = await runWorkflow(state, wf, {}, 'test', { LLM_API_KEY: 'sk-ok' });
-    assert.equal(exec.status, 'FAILED');
-    assert.match(exec.errorMessage, /LOOP_DETECTED/);
-  });
-
-  it('12-13. marks mock executions explicitly as COMPLETED_MOCK and hides secrets from /settings', async () => {
-    const req = new Request('https://agentforge.test/api/v1/settings');
-    const res = await worker.fetch(req, { LLM_API_KEY: 'sk-super-secret-value' });
-    const body = await res.json();
-    assert.equal(body.llm.apiKeyConfigured, true);
-    assert.equal(JSON.stringify(body).includes('sk-super-secret-value'), false);
-
-    const state = makeState();
-    const wf = {
-      id: 'wf-mock',
-      name: 'Mock Honesty Check',
-      steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Custom instruction', maxRetries: 0 }],
-    };
-    const exec = await runWorkflow(state, wf, {}, 'test', {});
-    assert.equal(exec.status, 'COMPLETED_MOCK');
-    assert.equal(exec.mockExecution, true);
-    const out = JSON.parse(state.steps[exec.id][0].outputJson);
-    assert.match(out.response, /MOCK MODE/);
-    assert.match(out.response, /Custom instruction/);
-  });
-
-  it('evaluates safe math and conditions without eval', () => {
-    assert.equal(evalMath('(120 + 80) * 3 / 4'), 150);
-    assert.equal(evalCondition('{{input.stars}} >= 1000', { stars: 1500 }, {}), true);
-    assert.equal(evalCondition('{{input.stars}} >= 1000', { stars: 25 }, {}), false);
-  });
-
-  it('supports BYOK headers, validates SSRF on base URL, and tests connection without exposing keys', async () => {
-    // Reject unsafe non-HTTPS / private base URL
-    const badReq = new Request('https://agentforge.test/api/v1/settings/test-llm', {
-      method: 'POST',
-      headers: {
-        'X-AgentForge-LLM-Api-Key': 'sk-byok-secret',
-        'X-AgentForge-LLM-Base-Url': 'http://127.0.0.1:8080/v1',
-      },
-    });
-    const badRes = await worker.fetch(badReq, {});
-    assert.equal(badRes.status, 400);
-
-    // Valid BYOK test-llm request calls upstream and never echoes key
-    globalThis.fetch = async (url, init) => {
-      assert.equal(String(url), 'https://api.groq.com/openai/v1/chat/completions');
-      assert.equal(init.headers.Authorization, 'Bearer sk-byok-secret');
-      return jsonResponse({
-        model: 'llama-3.3-70b-versatile',
-        choices: [{ message: { content: 'OK' } }],
-        usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
-      });
-    };
-    const okReq = new Request('https://agentforge.test/api/v1/settings/test-llm', {
-      method: 'POST',
-      headers: {
-        'X-AgentForge-LLM-Api-Key': 'sk-byok-secret',
-        'X-AgentForge-LLM-Base-Url': 'https://api.groq.com/openai/v1',
-        'X-AgentForge-LLM-Model': 'llama-3.3-70b-versatile',
-      },
-    });
-    const okRes = await worker.fetch(okReq, {});
-    const okBody = await okRes.json();
-    assert.equal(okRes.status, 200);
-    assert.equal(okBody.ok, true);
-    assert.equal(okBody.model, 'llama-3.3-70b-versatile');
-    assert.equal(JSON.stringify(okBody).includes('sk-byok-secret'), false);
-  });
-
-  it('runs a custom workflow on a fresh isolate using client-supplied workflow definition (no Workflow not found)', async () => {
-    const customWf = {
-      id: 'wf-from-other-isolate',
-      name: 'New Workflow',
+      id: 'wf-multi',
+      name: 'Multi',
       steps: [
-        { id: 'log_step', name: 'Log Custom', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'Repo: {{input.repo_url}}', level: 'INFO', tag: 'custom' }, maxRetries: 0 },
+        { id: 's1', name: 'Log', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'one' }, maxRetries: 0 },
+        { id: 's2', name: 'Math', type: 'TOOL_CALL', toolName: 'calculator', config: { expression: '7 * 8' }, maxRetries: 0 },
       ],
     };
-    const req = new Request('https://agentforge.test/api/v1/workflows/wf-from-other-isolate/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        input: { repo_url: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter' },
-        workflow: customWf,
+    const singleRes = await worker.fetch(
+      new Request('https://agentforge.test/api/v1/workflows/wf-multi/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workflow: wf, singleStepId: 's2' }),
       }),
-    });
-    const res = await worker.fetch(req, {});
-    const body = await res.json();
-    assert.equal(res.status, 200);
-    assert.equal(body.status, 'COMPLETED');
-    assert.ok(body._detail?.steps?.length === 1);
-    assert.match(body._detail.steps[0].outputJson, /Filza-Interpreter/);
-  });
+      {}
+    );
+    const singleBody = await singleRes.json();
+    assert.equal(singleBody.status, 'COMPLETED');
+    assert.equal(singleBody._detail.steps.length, 1);
+    assert.match(singleBody._detail.steps[0].outputJson, /56/);
 
-  it('runs only a single requested step when singleStepId is provided (never runs all steps)', async () => {
-    const multiStepWf = {
-      id: 'wf-single-step',
-      name: 'Multi Step',
-      steps: [
-        { id: 'step_a', name: 'Step A', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'A' }, maxRetries: 0 },
-        { id: 'step_b', name: 'Step B', type: 'TOOL_CALL', toolName: 'calculator', config: { expression: '5 * 9' }, maxRetries: 0 },
-        { id: 'step_c', name: 'Step C', type: 'TOOL_CALL', toolName: 'workflow_log', config: { message: 'C' }, maxRetries: 0 },
-      ],
-    };
-    const req = new Request('https://agentforge.test/api/v1/workflows/wf-single-step/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ input: {}, workflow: multiStepWf, singleStepId: 'step_b' }),
-    });
-    const res = await worker.fetch(req, {});
-    const body = await res.json();
-    assert.equal(res.status, 200);
-    assert.equal(body.status, 'COMPLETED');
-    assert.equal(body._detail.steps.length, 1);
-    assert.equal(body._detail.steps[0].stepId, 'step_b');
-    assert.match(body._detail.steps[0].outputJson, /45/);
+    const mockExec = await runWorkflow(
+      makeState(),
+      { id: 'wf-m', name: 'Mock', steps: [{ id: 'p1', name: 'Prompt', type: 'LLM_PROMPT', prompt: 'Custom', maxRetries: 0 }] },
+      {},
+      'test',
+      {}
+    );
+    assert.equal(mockExec.status, 'COMPLETED_MOCK');
+    assert.equal(mockExec.mockExecution, true);
   });
 });

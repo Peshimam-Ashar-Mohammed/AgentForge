@@ -1,6 +1,19 @@
-import React, { useRef, useState } from 'react';
-import { Copy, Edit3, GitBranch, Play, Plus, Search, Trash2, X } from 'lucide-react';
-import type { AgentDto, ToolDefinition, WorkflowDto } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  BookMarked,
+  Copy,
+  Edit3,
+  GitBranch,
+  Layers,
+  Play,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import { listSavedPrompts, savePrompts } from '../edgeStore';
+import type { AgentDto, SavedPrompt, ToolDefinition, WorkflowDto, WorkflowTemplate } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { EmptyState } from '../components/EmptyState';
 import { WorkflowBuilder } from '../components/WorkflowBuilder';
@@ -15,14 +28,23 @@ export const WorkflowsPage: React.FC<{
   onDelete: (id: string) => Promise<void>;
   onRun: (id: string, input: Record<string, unknown>, async?: boolean, workflowObj?: WorkflowDto, singleStepId?: string) => Promise<void>;
 }> = ({ workflows, tools, agents, onCreate, onUpdate, onDuplicate, onDelete, onRun }) => {
+  const [view, setView] = useState<'list' | 'templates' | 'prompts'>('list');
   const [search, setSearch] = useState('');
-  const [editing, setEditing] = useState<WorkflowDto | 'new' | null>(null);
+  const [editing, setEditing] = useState<WorkflowDto | Partial<WorkflowDto> | 'new' | null>(null);
   const [runModalWf, setRunModalWf] = useState<WorkflowDto | null>(null);
   const [runInputText, setRunInputText] = useState('{}');
   const [runAsync, setRunAsync] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
+  const [prompts, setPrompts] = useState<SavedPrompt[]>(() => listSavedPrompts());
+  const [editingPrompt, setEditingPrompt] = useState<SavedPrompt | null>(null);
+  const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
   const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    api.listTemplates().then(setTemplates).catch(() => {});
+  }, []);
 
   const openRunModal = (wf: WorkflowDto) => {
     if (inFlightRef.current) return;
@@ -55,10 +77,37 @@ export const WorkflowsPage: React.FC<{
     }
   };
 
+  const useTemplate = (tpl: WorkflowTemplate) => {
+    setEditing({
+      name: tpl.name,
+      description: tpl.description,
+      triggerType: 'MANUAL',
+      status: 'ACTIVE',
+      defaultInput: tpl.defaultInput,
+      steps: tpl.steps.map((s) => ({ ...s, config: { ...(s.config || {}) } })),
+    });
+    setView('list');
+  };
+
+  const persistPrompts = (next: SavedPrompt[]) => {
+    setPrompts(next);
+    savePrompts(next);
+  };
+
+  const savePromptEdit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPrompt || !editingPrompt.title.trim()) return;
+    const updated = { ...editingPrompt, updatedAt: new Date().toISOString() };
+    const exists = prompts.some((p) => p.id === updated.id);
+    persistPrompts(exists ? prompts.map((p) => (p.id === updated.id ? updated : p)) : [updated, ...prompts]);
+    setEditingPrompt(null);
+  };
+
   if (editing) {
+    const wfProp = editing === 'new' ? null : (editing as WorkflowDto);
     return (
       <WorkflowBuilder
-        workflow={editing === 'new' ? null : editing}
+        workflow={wfProp}
         tools={tools}
         agents={agents}
         onSave={async (payload, existingId) => {
@@ -82,7 +131,7 @@ export const WorkflowsPage: React.FC<{
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">Workflows</h2>
-          <p className="text-xs text-zinc-500 mt-0.5">Construct sequential pipelines, configure triggers, and execute runs.</p>
+          <p className="text-xs text-zinc-500 mt-0.5">Construct pipelines, launch reusable templates, and organize prompts.</p>
         </div>
         <button onClick={() => setEditing('new')} className="btn-primary">
           <Plus className="h-3.5 w-3.5" />
@@ -90,94 +139,243 @@ export const WorkflowsPage: React.FC<{
         </button>
       </div>
 
-      <div className="relative max-w-sm">
-        <Search className="h-3.5 w-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-9 pr-3 py-1.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 transition-colors"
-          placeholder="Search workflows..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
+      {/* Sub-navigation tabs */}
+      <div className="flex items-center gap-1 border-b border-zinc-200 dark:border-zinc-800">
+        <button
+          onClick={() => setView('list')}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors ${
+            view === 'list' ? 'border-blue-600 text-zinc-900 dark:text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+          }`}
+        >
+          <GitBranch className="h-3.5 w-3.5" /> Workflows ({workflows.length})
+        </button>
+        <button
+          onClick={() => setView('templates')}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors ${
+            view === 'templates' ? 'border-blue-600 text-zinc-900 dark:text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+          }`}
+        >
+          <Layers className="h-3.5 w-3.5" /> Templates ({templates.length})
+        </button>
+        <button
+          onClick={() => setView('prompts')}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors ${
+            view === 'prompts' ? 'border-blue-600 text-zinc-900 dark:text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+          }`}
+        >
+          <BookMarked className="h-3.5 w-3.5" /> Prompt Library ({prompts.length})
+        </button>
       </div>
 
-      {filtered.length === 0 ? (
-        <EmptyState
-          icon={GitBranch}
-          title="No workflows found"
-          description="Create a workflow to orchestrate tools, bounded AI agents, LLM prompts, and human approval gates."
-          action={
-            <button onClick={() => setEditing('new')} className="btn-primary">
-              <Plus className="h-3.5 w-3.5" /> Create Workflow
+      {view === 'list' && (
+        <>
+          <div className="relative max-w-sm">
+            <Search className="h-3.5 w-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              className="w-full rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-9 pr-3 py-1.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 transition-colors"
+              placeholder="Search workflows..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+
+          {filtered.length === 0 ? (
+            <EmptyState
+              icon={GitBranch}
+              title="No workflows found"
+              description="Create a workflow or start from one of the 7 reusable templates."
+              action={
+                <button onClick={() => setView('templates')} className="btn-primary">
+                  <Layers className="h-3.5 w-3.5" /> Browse Templates
+                </button>
+              }
+            />
+          ) : (
+            <div className="panel overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-zinc-50 dark:bg-zinc-900/80 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500">
+                    <tr>
+                      <th className="text-left font-medium px-4 py-2.5">Name</th>
+                      <th className="text-left font-medium px-4 py-2.5">Status</th>
+                      <th className="text-left font-medium px-4 py-2.5">Trigger</th>
+                      <th className="text-right font-medium px-4 py-2.5">Steps</th>
+                      <th className="text-right font-medium px-4 py-2.5">Ver</th>
+                      <th className="text-right font-medium px-4 py-2.5">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                    {filtered.map((wf) => (
+                      <tr key={wf.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 transition-colors">
+                        <td className="px-4 py-3">
+                          <button
+                            onClick={() => setEditing(wf)}
+                            className="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400"
+                          >
+                            {wf.name}
+                            {wf.demo && (
+                              <span className="ml-2 px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/20 text-[10px] font-mono text-blue-600 dark:text-blue-400">
+                                DEMO
+                              </span>
+                            )}
+                          </button>
+                          {wf.description && (
+                            <div className="text-[11px] text-zinc-500 mt-0.5 line-clamp-1 max-w-md">{wf.description}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3"><StatusBadge status={wf.status} /></td>
+                        <td className="px-4 py-3 font-mono text-zinc-500">{wf.triggerType}</td>
+                        <td className="px-4 py-3 font-mono text-right">{wf.steps.length}</td>
+                        <td className="px-4 py-3 font-mono text-right text-zinc-500">v{wf.version}</td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center justify-end gap-1">
+                            <button
+                              onClick={() => openRunModal(wf)}
+                              disabled={Boolean(runningId)}
+                              className="btn-primary px-2 py-1 text-xs"
+                              title="Run only this workflow"
+                            >
+                              <Play className="h-3 w-3" />
+                              {runningId === wf.id ? 'Running...' : 'Run'}
+                            </button>
+                            <button onClick={() => setEditing(wf)} className="btn-secondary px-2 py-1" title="Open builder">
+                              <Edit3 className="h-3 w-3" />
+                            </button>
+                            <button onClick={() => onDuplicate(wf.id)} className="btn-secondary px-2 py-1" title="Duplicate">
+                              <Copy className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => onDelete(wf.id)}
+                              className="btn-secondary px-2 py-1 hover:text-red-600"
+                              title="Delete"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {view === 'templates' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {templates.map((tpl) => (
+            <div key={tpl.id} className="panel p-4 flex flex-col justify-between gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500">
+                    {tpl.category}
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">{tpl.steps.length} steps</span>
+                </div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 mt-2">{tpl.name}</h3>
+                <p className="text-xs text-zinc-500 mt-1">{tpl.description}</p>
+              </div>
+              <button onClick={() => useTemplate(tpl)} className="btn-secondary w-full text-xs">
+                <Plus className="h-3.5 w-3.5" /> Use Template
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {view === 'prompts' && (
+        <div className="space-y-4">
+          <div className="flex justify-end">
+            <button
+              onClick={() =>
+                setEditingPrompt({
+                  id: `prompt-${Date.now()}`,
+                  title: '',
+                  category: 'Engineering',
+                  content: '',
+                  updatedAt: new Date().toISOString(),
+                })
+              }
+              className="btn-secondary text-xs"
+            >
+              <Plus className="h-3.5 w-3.5" /> New Prompt
             </button>
-          }
-        />
-      ) : (
-        <div className="panel overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead className="bg-zinc-50 dark:bg-zinc-900/80 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500">
-                <tr>
-                  <th className="text-left font-medium px-4 py-2.5">Name</th>
-                  <th className="text-left font-medium px-4 py-2.5">Status</th>
-                  <th className="text-left font-medium px-4 py-2.5">Trigger</th>
-                  <th className="text-right font-medium px-4 py-2.5">Steps</th>
-                  <th className="text-right font-medium px-4 py-2.5">Ver</th>
-                  <th className="text-right font-medium px-4 py-2.5">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                {filtered.map((wf) => (
-                  <tr key={wf.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 transition-colors">
-                    <td className="px-4 py-3">
-                      <button
-                        onClick={() => setEditing(wf)}
-                        className="text-left font-medium text-zinc-900 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400"
-                      >
-                        {wf.name}
-                        {wf.demo && (
-                          <span className="ml-2 px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/20 text-[10px] font-mono text-blue-600 dark:text-blue-400">
-                            DEMO
-                          </span>
-                        )}
-                      </button>
-                      {wf.description && (
-                        <div className="text-[11px] text-zinc-500 mt-0.5 line-clamp-1 max-w-md">{wf.description}</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3"><StatusBadge status={wf.status} /></td>
-                    <td className="px-4 py-3 font-mono text-zinc-500">{wf.triggerType}</td>
-                    <td className="px-4 py-3 font-mono text-right">{wf.steps.length}</td>
-                    <td className="px-4 py-3 font-mono text-right text-zinc-500">v{wf.version}</td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          onClick={() => openRunModal(wf)}
-                          disabled={Boolean(runningId)}
-                          className="btn-primary px-2 py-1 text-xs"
-                          title="Run only this workflow"
-                        >
-                          <Play className="h-3 w-3" />
-                          {runningId === wf.id ? 'Running...' : 'Run'}
-                        </button>
-                        <button onClick={() => setEditing(wf)} className="btn-secondary px-2 py-1" title="Open builder">
-                          <Edit3 className="h-3 w-3" />
-                        </button>
-                        <button onClick={() => onDuplicate(wf.id)} className="btn-secondary px-2 py-1" title="Duplicate">
-                          <Copy className="h-3 w-3" />
-                        </button>
-                        <button
-                          onClick={() => onDelete(wf.id)}
-                          className="btn-secondary px-2 py-1 hover:text-red-600"
-                          title="Delete"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          </div>
+
+          {editingPrompt && (
+            <form onSubmit={savePromptEdit} className="panel p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Prompt Title</label>
+                  <input
+                    className="input-field"
+                    value={editingPrompt.title}
+                    onChange={(e) => setEditingPrompt({ ...editingPrompt, title: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="label">Category</label>
+                  <input
+                    className="input-field"
+                    value={editingPrompt.category}
+                    onChange={(e) => setEditingPrompt({ ...editingPrompt, category: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="label">Prompt Content</label>
+                <textarea
+                  className="input-field font-mono text-xs min-h-[110px]"
+                  value={editingPrompt.content}
+                  onChange={(e) => setEditingPrompt({ ...editingPrompt, content: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setEditingPrompt(null)} className="btn-secondary text-xs">Cancel</button>
+                <button type="submit" className="btn-primary text-xs">Save Prompt</button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {prompts.map((p) => (
+              <div key={p.id} className="panel p-4 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{p.title}</h3>
+                    <span className="text-[10px] font-mono text-zinc-500 uppercase">{p.category}</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(p.content);
+                          setCopiedPromptId(p.id);
+                          setTimeout(() => setCopiedPromptId(null), 1500);
+                        } catch { /* ignore */ }
+                      }}
+                      className="btn-secondary px-2 py-1 text-[11px]"
+                    >
+                      <Copy className="h-3 w-3" /> {copiedPromptId === p.id ? 'Copied' : 'Copy'}
+                    </button>
+                    <button onClick={() => setEditingPrompt(p)} className="btn-secondary px-2 py-1">
+                      <Edit3 className="h-3 w-3" />
+                    </button>
+                    <button
+                      onClick={() => persistPrompts(prompts.filter((x) => x.id !== p.id))}
+                      className="btn-secondary px-2 py-1 hover:text-red-600"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+                <pre className="code-block max-h-28 whitespace-pre-wrap text-[11px]">{p.content}</pre>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -218,7 +416,7 @@ export const WorkflowsPage: React.FC<{
             )}
             <div className="flex justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
               <button onClick={() => setRunModalWf(null)} className="btn-secondary">Cancel</button>
-              <button onClick={confirmRun} disabled={runningId === runModalWf.id} className="btn-primary">
+              <button onClick={confirmRun} disabled={Boolean(runningId)} className="btn-primary">
                 <Play className="h-3.5 w-3.5" />
                 {runningId === runModalWf.id ? 'Starting...' : 'Start Execution'}
               </button>
