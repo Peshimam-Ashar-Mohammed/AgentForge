@@ -14,7 +14,7 @@ Cloudflare Workers Free Tier (cloudflare/worker.js + cloudflare/src/*)
   ├── security.js  (secret redaction, SSRF guard, <untrusted_data> framing, headers)
   ├── github.js    (branch discovery, raw CDN first, 10-min cache, diagnostic)
   ├── llm.js       (OpenAI-compatible /chat/completions + native tool_calls + backoff)
-  ├── tools.js     (16 registered tools with permissions & timeouts)
+  ├── tools.js     (20 registered tools: research, data, compute, GitHub, workflow)
   ├── engine.js    (cycle-checked validation, interpolation, bounded agent loop)
   └── seeds.js     (2 agents, 3 workflows, 7 reusable workflow templates)
           │  Optional BACKEND_ORIGIN proxy
@@ -102,7 +102,7 @@ API keys are never returned by backend endpoints or written to logs.
 ## Running Tests
 
 ```bash
-# Cloudflare Worker runtime + security + GitHub + validation tests (12 tests)
+# Cloudflare Worker runtime + security + GitHub + Task Studio tests (14 tests)
 node --test cloudflare/worker.test.mjs
 
 # Backend unit + Spring Boot integration tests (19 tests)
@@ -122,7 +122,7 @@ cd frontend && npm test && npm run build
 AgentForge includes [wrangler.jsonc](wrangler.jsonc), [cloudflare/worker.js](cloudflare/worker.js), and modular runtime handlers under `cloudflare/src/` configured strictly for the **Cloudflare Workers Free Tier** (no paid Containers, KV, D1, or R2 add-ons), with Workers Observability enabled (`"observability": { "enabled": true }`).
 
 - **Live Deployment**: `https://agentforge.2300030935.workers.dev/`
-- **Health Endpoint**: `GET /health` and `GET /api/v1/health` (returns `version: "2.1.0"`, `toolsRegistered: 16`, subsystem readiness `checks`, `X-Request-Id`)
+- **Health Endpoint**: `GET /health` and `GET /api/v1/health` (returns `version: "2.2.0"`, `toolsRegistered: 20`, subsystem readiness `checks`, `X-Request-Id`)
 - **Static assets (`frontend/dist`)** are served free via Workers Static Assets (`run_worker_first: ["/api/*", "/health"]`).
 - **Edge API (`cloudflare/worker.js`)**:
   - Proxies transparently to `BACKEND_ORIGIN` when set (Spring Boot + PostgreSQL).

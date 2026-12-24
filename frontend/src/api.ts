@@ -95,6 +95,25 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  runCustomTask: async (payload: {
+    prompt: string;
+    context?: string;
+    title?: string;
+    agentId?: string;
+    allowedTools?: string[];
+    maxSteps?: number;
+  }) => {
+    const res = await request<WorkflowExecution & { _detail?: ExecutionDetail }>('/tasks/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res._detail) {
+      saveExecutionDetailLocal(res._detail);
+    }
+    const { _detail, ...exec } = res;
+    return { execution: exec, detail: _detail || null };
+  },
+
   listWorkflows: async () => mergeWorkflows(await request<WorkflowDto[]>('/workflows')),
   createWorkflow: async (payload: Partial<WorkflowDto>) => {
     const created = await request<WorkflowDto>('/workflows', { method: 'POST', body: JSON.stringify(payload) });

@@ -246,6 +246,18 @@ function buildDefaultArgs(tool?: ToolDefinition): string {
       obj[field.name] = '{"service":{"name":"AgentForge","version":"2.1.0"}}';
     } else if (tool.name === 'json_transform' && field.name === 'path') {
       obj[field.name] = 'service.version';
+    } else if (tool.name === 'web_research' && field.name === 'query') {
+      obj[field.name] = 'WebAssembly Component Model';
+    } else if (tool.name === 'regex_extract' && field.name === 'text') {
+      obj[field.name] = 'Alert from 10.0.1.5 at 2026-12-24T10:00:00Z see https://agentforge.dev cc ops@agentforge.dev';
+    } else if (tool.name === 'unit_convert' && field.name === 'value') {
+      obj[field.name] = 4.5;
+    } else if (tool.name === 'unit_convert' && field.name === 'from') {
+      obj[field.name] = 'TB';
+    } else if (tool.name === 'unit_convert' && field.name === 'to') {
+      obj[field.name] = 'GB';
+    } else if (tool.name === 'markdown_table' && field.name === 'data') {
+      obj[field.name] = '[{"service":"auth","errors":12},{"service":"payments","errors":410}]';
     } else if (tool.name === 'workflow_log' && field.name === 'message') {
       obj[field.name] = 'Test log entry from Tool Registry UI';
     } else if (field.required) {

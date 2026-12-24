@@ -100,8 +100,11 @@ export const OverviewPage: React.FC<{
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button onClick={() => onNavigate('tasks')} className="btn-secondary">
+            Task Studio
+          </button>
           <button onClick={() => onNavigate('workflows')} className="btn-secondary">
-            Manage Workflows
+            Workflows
           </button>
           <button onClick={onRunDemo} disabled={runningDemo || !data.demoWorkflowId} className="btn-primary">
             <Play className="h-3.5 w-3.5" />

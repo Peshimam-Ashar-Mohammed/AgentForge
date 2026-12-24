@@ -67,7 +67,7 @@ function buildHealthPayload(env, requestId) {
   return {
     status: llmCfg.mode === 'error' ? 'degraded' : 'ok',
     service: 'agentforge',
-    version: '2.1.0',
+    version: '2.2.0',
     runtime: proxied ? 'cloudflare-proxy-to-backend' : 'cloudflare-workers-free',
     timestamp: nowIso(),
     requestId,
@@ -170,7 +170,7 @@ export default {
 
     try {
       // Lightweight per-IP rate guard on expensive execution endpoints
-      if (method === 'POST' && (path.endsWith('/run') || path.endsWith('/execute') || path === '/settings/test-llm')) {
+      if (method === 'POST' && (path.endsWith('/run') || path === '/tasks/run' || path.endsWith('/execute') || path === '/settings/test-llm')) {
         const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'local';
         const rl = checkRateLimit(`${clientIp}:${path.includes('/tools/') ? 'tool' : path === '/settings/test-llm' ? 'test' : 'run'}`, 30, 60_000);
         if (!rl.allowed) {
@@ -232,6 +232,88 @@ export default {
           demoWorkflowId: state.workflows.find((w) => w.demo)?.id || state.workflows[0]?.id || null,
           recentExecutions: state.executions.slice(0, 8),
         }, 200, requestId);
+      }
+
+      // Autonomous AI Task Studio — run ANY plain-English task with dynamic tool selection
+      if (path === '/tasks/run' && method === 'POST') {
+        const body = await readJsonBody(request);
+        const prompt = String(body.prompt || '').trim();
+        if (!prompt) {
+          return jsonResp({ message: 'Task prompt is required.', requestId }, 400, requestId);
+        }
+        if (prompt.length > 12_000) {
+          return jsonResp({ message: 'Task prompt exceeds 12,000 character limit.', requestId }, 400, requestId);
+        }
+        const rawContext = body.context !== undefined ? String(body.context) : '';
+        const selectedAgentId = body.agentId || state.agents[0]?.id || 'agent-general-autonomous';
+        const baseAgent = state.agents.find((a) => a.id === selectedAgentId) || state.agents[0];
+        if (Array.isArray(body.allowedTools) && body.allowedTools.length > 0) {
+          // Validate requested tools exist in registry
+          const validNames = new Set(TOOLS.map((t) => t.name));
+          const filtered = body.allowedTools.filter((n) => validNames.has(n));
+          if (filtered.length === 0) {
+            return jsonResp({ message: 'At least one valid tool must be selected.', requestId }, 400, requestId);
+          }
+          body.allowedTools = filtered;
+        }
+        const maxSteps = Math.max(1, Math.min(10, Number(body.maxSteps || baseAgent?.maxSteps || 6)));
+        const tempAgentId = `task-agent-${uid().slice(0, 8)}`;
+        const taskAgent = {
+          ...(baseAgent || {
+            name: 'General Autonomous Agent',
+            systemPrompt: 'Solve any requested task thoroughly using permitted tools when helpful and clean Markdown output.',
+            modelName: 'auto',
+            maxDurationSeconds: 90,
+            maxRetries: 1,
+            tokenBudget: 16000,
+          }),
+          id: tempAgentId,
+          maxSteps,
+          allowedTools: Array.isArray(body.allowedTools) && body.allowedTools.length > 0
+            ? body.allowedTools
+            : (baseAgent?.allowedTools || TOOLS.map((t) => t.name)),
+          active: true,
+        };
+        const title = String(body.title || prompt.replace(/\s+/g, ' ').slice(0, 56)).trim() || 'Custom AI Task';
+        const taskWf = {
+          id: `task-${uid().slice(0, 8)}`,
+          name: title,
+          description: prompt.slice(0, 200),
+          triggerType: 'MANUAL',
+          steps: [
+            {
+              id: 'task_step_1',
+              name: 'Execute Custom AI Task',
+              type: 'AGENT_TASK',
+              agentId: tempAgentId,
+              prompt,
+              config: {},
+              maxRetries: 0,
+              requireApproval: false,
+            },
+          ],
+        };
+        // Temporarily attach scoped task agent without polluting permanent agent list
+        state.agents.push(taskAgent);
+        let exec;
+        try {
+          const inputPayload = rawContext.trim()
+            ? { task: prompt, context: rawContext.trim() }
+            : { task: prompt };
+          exec = await runWorkflow(state, taskWf, inputPayload, 'admin@agentforge.local', effectiveEnv);
+        } finally {
+          state.agents = state.agents.filter((a) => a.id !== tempAgentId);
+        }
+        logStructured('info', 'task_executed', {
+          requestId,
+          executionId: exec.id,
+          status: exec.status,
+          provider: exec.llmProvider,
+          model: exec.llmModel,
+          durationMs: exec.totalDurationMs,
+          totalTokens: exec.totalTokens,
+        });
+        return jsonResp({ ...exec, _detail: buildDetail(state, exec) }, 200, requestId);
       }
 
       // Workflow templates

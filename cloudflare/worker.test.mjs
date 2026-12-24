@@ -57,11 +57,15 @@ describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
     globalThis.fetch = originalFetch;
   });
 
-  it('registers all 16 safe tools with permission tags', () => {
-    assert.equal(TOOLS.length, 16);
+  it('registers all 20 safe tools with permission tags', () => {
+    assert.equal(TOOLS.length, 20);
     for (const t of TOOLS) {
       assert.ok(t.name && t.description && t.permission && t.timeoutMs > 0);
     }
+    assert.ok(TOOLS.some((t) => t.name === 'web_research'));
+    assert.ok(TOOLS.some((t) => t.name === 'regex_extract'));
+    assert.ok(TOOLS.some((t) => t.name === 'unit_convert'));
+    assert.ok(TOOLS.some((t) => t.name === 'markdown_table'));
   });
 
   it('parses GitHub HTTPS, .git, owner/repo, /tree/branch/subdir, and /blob/branch/path URLs', () => {
@@ -126,8 +130,8 @@ describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
     assert.ok(hRes.headers.get('X-Request-Id'));
     const hBody = await hRes.json();
     assert.equal(hBody.status, 'ok');
-    assert.equal(hBody.version, '2.1.0');
-    assert.equal(hBody.toolsRegistered, 16);
+    assert.equal(hBody.version, '2.2.0');
+    assert.equal(hBody.toolsRegistered, 20);
 
     const tRes = await worker.fetch(new Request('https://agentforge.test/api/v1/templates'), {});
     const templates = await tRes.json();
@@ -282,7 +286,7 @@ describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
     assert.match(res.headers.get('Strict-Transport-Security') || '', /max-age=/);
     assert.match(res.headers.get('Permissions-Policy') || '', /camera=\(\)/);
     const body = await res.json();
-    assert.equal(body.version, '2.1.0');
+    assert.equal(body.version, '2.2.0');
     assert.equal(body.checks.app.status, 'ok');
     assert.equal(body.checks.llm.status, 'mock');
     assert.equal(body.checks.github.status, 'public_only');
@@ -322,5 +326,90 @@ describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
     assert.equal(checkRateLimit(rlKey, 2, 60_000).allowed, true);
     assert.equal(checkRateLimit(rlKey, 2, 60_000).allowed, true);
     assert.equal(checkRateLimit(rlKey, 2, 60_000).allowed, false);
+  });
+
+  it('executes general-purpose tools: web_research, regex_extract (with ReDoS guard), unit_convert, and markdown_table', async () => {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('wikipedia.org')) {
+        return jsonResponse({ query: { search: [{ title: 'WebAssembly', snippet: 'Portable <b>binary</b> format' }] } });
+      }
+      if (u.includes('hn.algolia.com')) {
+        return jsonResponse({ hits: [{ objectID: '42', title: 'Wasm Component Model', url: 'https://example.org/wasm', points: 120 }] });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const wr = await execTool('web_research', { query: 'WebAssembly', limit: 2 });
+    assert.equal(wr.success, true);
+    assert.equal(wr.output.wikipedia.length, 1);
+    assert.equal(wr.output.wikipedia[0].snippet, 'Portable binary format');
+    assert.equal(wr.output.hackernews[0].points, 120);
+
+    const rx = await execTool('regex_extract', { text: 'Email ops@test.dev and https://agentforge.dev on 2026-12-24', preset: 'emails' });
+    assert.equal(rx.success, true);
+    assert.deepEqual(rx.output.matches, ['ops@test.dev']);
+
+    const redos = await execTool('regex_extract', { text: 'aaaa', preset: 'custom', pattern: '(a+)+' });
+    assert.equal(redos.success, false);
+    assert.match(redos.error, /ReDoS/);
+
+    const uc = await execTool('unit_convert', { value: 4.5, from: 'TB', to: 'GB' });
+    assert.equal(uc.success, true);
+    assert.equal(uc.output.result, 4608);
+
+    const temp = await execTool('unit_convert', { value: 100, from: 'C', to: 'F' });
+    assert.equal(temp.success, true);
+    assert.equal(temp.output.result, 212);
+
+    const tbl = await execTool('markdown_table', { data: '[{"svc":"api|v1","err":2}]' });
+    assert.equal(tbl.success, true);
+    assert.match(tbl.output.markdown, /api\\\|v1/);
+  });
+
+  it('executes arbitrary non-GitHub tasks via POST /api/v1/tasks/run with dynamic tool calls', async () => {
+    let calls = 0;
+    globalThis.fetch = async (url) => {
+      assert.match(String(url), /\/chat\/completions$/);
+      calls++;
+      if (calls === 1) {
+        return jsonResponse({
+          model: 'test-model',
+          choices: [{
+            message: {
+              role: 'assistant',
+              tool_calls: [{ id: 'tc1', function: { name: 'unit_convert', arguments: JSON.stringify({ value: 2, from: 'GB', to: 'MB' }) } }],
+            },
+            finish_reason: 'tool_calls',
+          }],
+          usage: { total_tokens: 50 },
+        });
+      }
+      return jsonResponse({
+        model: 'test-model',
+        choices: [{ message: { content: '2 GB equals **2048 MB**.' }, finish_reason: 'stop' }],
+        usage: { total_tokens: 40 },
+      });
+    };
+
+    const res = await worker.fetch(
+      new Request('https://agentforge.test/api/v1/tasks/run', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AgentForge-LLM-Api-Key': 'sk-task-test-key-123456',
+          'X-AgentForge-LLM-Model': 'test-model',
+        },
+        body: JSON.stringify({ prompt: 'Convert 2 GB to MB and explain.', allowedTools: ['unit_convert', 'calculator'] }),
+      }),
+      {}
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'COMPLETED');
+    assert.equal(body.totalTokens, 90);
+    assert.equal(body._detail.toolCalls.length, 1);
+    assert.equal(body._detail.toolCalls[0].toolName, 'unit_convert');
+    assert.match(body._detail.steps[0].outputJson, /2048 MB/);
   });
 });

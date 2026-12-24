@@ -3,6 +3,8 @@
 export const SAFE_DOMAINS = [
   'api.github.com',
   'raw.githubusercontent.com',
+  'en.wikipedia.org',
+  'hn.algolia.com',
   'httpbin.org',
   'jsonplaceholder.typicode.com',
 ];

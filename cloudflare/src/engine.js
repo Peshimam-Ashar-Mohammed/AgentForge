@@ -190,7 +190,7 @@ async function runAgentLoop({ exec, stepDef, agent, taskPrompt, input, stepOutpu
       throw new Error(`TOKEN_BUDGET_EXCEEDED: Agent reached token budget (${totalTokens}/${tokenBudget}).`);
     }
 
-    const remainingTokens = Math.max(128, Math.min(1400, tokenBudget - totalTokens));
+    const remainingTokens = Math.max(128, Math.min(2400, tokenBudget - totalTokens));
     const resp = await callOpenAiCompatible({
       config,
       systemPrompt: sysPrompt,
@@ -283,6 +283,35 @@ async function runAgentLoop({ exec, stepDef, agent, taskPrompt, input, stepOutpu
     }
   }
 
+  // Allow one final tool-free synthesis turn so gathered evidence isn't lost on maxSteps
+  if (totalTokens < tokenBudget) {
+    messages.push({
+      role: 'user',
+      content: `You have reached the tool-iteration limit (maxSteps=${maxSteps}). Synthesize your best complete, evidence-grounded answer now in clean Markdown using only the information already gathered. Explicitly note anything that could not be verified.`,
+    });
+    const finalResp = await callOpenAiCompatible({
+      config,
+      systemPrompt: sysPrompt,
+      messages,
+      tools: [],
+      maxTokens: Math.max(256, Math.min(2400, tokenBudget - totalTokens)),
+      modelOverride: agent.modelName,
+    });
+    totalTokens += finalResp.totalTokens;
+    trace.push({ iteration: maxSteps + 1, decision: 'max_steps_synthesis', model: finalResp.model, tokens: finalResp.totalTokens });
+    return {
+      isMock: false,
+      provider: finalResp.provider,
+      model: finalResp.model,
+      stopReason: 'MAX_STEPS_SYNTHESIZED',
+      iterations: maxSteps,
+      tokensUsed: totalTokens,
+      durationMs: Date.now() - startTime,
+      answer: finalResp.content,
+      trace,
+    };
+  }
+
   throw new Error(`MAX_STEPS_REACHED: Agent stopped after reaching maxSteps limit (${maxSteps}).`);
 }
 
@@ -292,26 +321,29 @@ function validateAndParseReport(rawContent, ctx, provider, model) {
   if (fenced) jsonStr = fenced[1].trim();
   const start = jsonStr.indexOf('{');
   const end = jsonStr.lastIndexOf('}');
+  const fallbackTitle = ctx.fullName || ctx.repoUrl
+    ? `Engineering Report: ${ctx.fullName || ctx.repoUrl}`
+    : 'Task Output Report';
   if (start >= 0 && end > start) {
     try {
       const parsed = JSON.parse(jsonStr.slice(start, end + 1));
-      parsed.title ||= `Engineering Report: ${ctx.fullName || ctx.repoUrl || 'Repository'}`;
+      parsed.title ||= fallbackTitle;
       parsed.executiveSummary ||= String(rawContent).slice(0, 800);
       parsed.generatedAt ||= nowIso();
       parsed.provider ||= provider;
       parsed.model ||= model;
-      parsed.dataSource ||= ctx.source || 'github_api';
+      parsed.dataSource ||= ctx.source || 'agent_execution';
       return parsed;
     } catch { /* fall through to prose wrapper */ }
   }
   return {
-    title: `Engineering Report: ${ctx.fullName || ctx.repoUrl || 'Repository'}`,
+    title: fallbackTitle,
     executiveSummary: rawContent,
     generatedAt: nowIso(),
     provider,
     model,
-    dataSource: ctx.source || 'github_api',
-    keyFindings: ['Model returned formatted prose; full report preserved in executiveSummary.'],
+    dataSource: ctx.source || 'agent_execution',
+    keyFindings: ['Model returned formatted prose; full output preserved above.'],
     recommendations: [],
   };
 }

@@ -239,6 +239,62 @@ export const TOOLS = [
       { name: 'tag', type: 'string', description: 'Optional category tag', required: false, defaultValue: 'workflow' },
     ],
   },
+  {
+    name: 'web_research',
+    description: 'Searches public knowledge sources (Wikipedia and Hacker News) with zero API keys required for real-time topic, tech, news, or concept research.',
+    category: 'research',
+    sensitive: false,
+    permission: 'web:read',
+    timeoutMs: 12000,
+    safetyNote: 'Queries only official public Wikipedia & HN Algolia REST APIs with timeouts and size limits. Results are untrusted external data.',
+    inputSchema: [
+      { name: 'query', type: 'string', description: 'Search topic, question, library, person, or event', required: true },
+      { name: 'source', type: 'string', description: 'both | wikipedia | hackernews', required: false, defaultValue: 'both' },
+      { name: 'limit', type: 'number', description: 'Max results per source (1-8)', required: false, defaultValue: 4 },
+    ],
+  },
+  {
+    name: 'regex_extract',
+    description: 'Extracts emails, URLs, numbers, ISO dates, IPv4 addresses, or custom bounded regex matches from arbitrary text.',
+    category: 'data',
+    sensitive: false,
+    permission: 'data:read',
+    timeoutMs: 2000,
+    safetyNote: 'Guards against catastrophic backtracking (ReDoS) by capping text and pattern length and disallowing nested quantifiers.',
+    inputSchema: [
+      { name: 'text', type: 'string', description: 'Source text to scan', required: true },
+      { name: 'preset', type: 'string', description: 'emails | urls | numbers | dates | ipv4 | custom', required: false, defaultValue: 'urls' },
+      { name: 'pattern', type: 'string', description: 'Custom regex pattern (when preset=custom, max 120 chars)', required: false },
+    ],
+  },
+  {
+    name: 'unit_convert',
+    description: 'Converts numeric quantities across data sizes (B/KB/MB/GB/TB), time (ms/s/m/h/d), temperature (C/F/K), distance (m/km/mi/ft), and mass (g/kg/lb/oz).',
+    category: 'developer',
+    sensitive: false,
+    permission: 'compute:safe',
+    timeoutMs: 1000,
+    safetyNote: 'Pure deterministic unit conversion table. Zero code execution.',
+    inputSchema: [
+      { name: 'value', type: 'number', description: 'Numeric value to convert', required: true },
+      { name: 'from', type: 'string', description: 'Source unit (e.g. GB, ms, C, km, kg)', required: true },
+      { name: 'to', type: 'string', description: 'Target unit (e.g. MB, h, F, mi, lb)', required: true },
+    ],
+  },
+  {
+    name: 'markdown_table',
+    description: 'Converts a JSON array of objects or CSV text into a cleanly formatted GitHub-Flavored Markdown table.',
+    category: 'data',
+    sensitive: false,
+    permission: 'data:read',
+    timeoutMs: 1500,
+    safetyNote: 'Escapes pipe characters safely. Pure deterministic formatting.',
+    inputSchema: [
+      { name: 'data', type: 'string', description: 'JSON array string or CSV text', required: true },
+      { name: 'format', type: 'string', description: 'auto | json | csv', required: false, defaultValue: 'auto' },
+      { name: 'maxRows', type: 'number', description: 'Maximum rows to render (1-50)', required: false, defaultValue: 25 },
+    ],
+  },
 ];
 
 // Safe recursive-descent arithmetic parser (no eval / Function)
@@ -495,6 +551,151 @@ export async function execTool(name, args = {}, env = {}) {
           message: redactSecrets(truncate(args.message, 1000)),
           timestamp: new Date().toISOString(),
         };
+        break;
+      }
+      case 'web_research': {
+        const query = String(args.query || '').trim();
+        if (!query) throw new Error("Missing required argument 'query'");
+        const source = String(args.source || 'both').toLowerCase();
+        const limit = Math.max(1, Math.min(8, Number(args.limit || 4)));
+        const results = { query, wikipedia: [], hackernews: [] };
+        const fetchJsonTimed = async (targetUrl) => {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 9000);
+          try {
+            const r = await fetch(targetUrl, {
+              headers: { 'User-Agent': 'AgentForge/2.2 (https://agentforge.2300030935.workers.dev)' },
+              signal: ctrl.signal,
+            });
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return await r.json();
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+        const tasks = [];
+        if (source === 'both' || source === 'wikipedia') {
+          tasks.push((async () => {
+            try {
+              const data = await fetchJsonTimed(
+                `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${limit}&format=json&utf8=1`
+              );
+              results.wikipedia = (data?.query?.search || []).map((item) => ({
+                title: item.title,
+                snippet: String(item.snippet || '').replace(/<[^>]+>/g, ''),
+                url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(item.title || '').replace(/ /g, '_'))}`,
+              }));
+            } catch (err) {
+              results.wikipediaError = String(err.message || err);
+            }
+          })());
+        }
+        if (source === 'both' || source === 'hackernews') {
+          tasks.push((async () => {
+            try {
+              const data = await fetchJsonTimed(
+                `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&hitsPerPage=${limit}`
+              );
+              results.hackernews = (data?.hits || []).map((hit) => ({
+                title: hit.title || hit.story_title || '',
+                url: hit.url || `https://news.ycombinator.com/item?id=${hit.objectID}`,
+                points: hit.points || 0,
+                author: hit.author || '',
+                createdAt: hit.created_at || '',
+              }));
+            } catch (err) {
+              results.hackernewsError = String(err.message || err);
+            }
+          })());
+        }
+        await Promise.all(tasks);
+        output = results;
+        break;
+      }
+      case 'regex_extract': {
+        const text = String(args.text ?? '');
+        if (!text) throw new Error("Missing required argument 'text'");
+        if (text.length > 50_000) throw new Error('Text exceeds 50,000 char safety limit.');
+        const preset = String(args.preset || 'urls').toLowerCase();
+        const PRESETS = {
+          emails: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+          urls: /https?:\/\/[^\s"'<>)\]]+/g,
+          numbers: /-?\d+(?:\.\d+)?/g,
+          dates: /\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?Z?)?\b/g,
+          ipv4: /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
+        };
+        let re;
+        if (preset === 'custom') {
+          const pat = String(args.pattern || '');
+          if (!pat || pat.length > 120) throw new Error('Custom pattern must be 1-120 characters.');
+          if (/(\([^)]*[+*][^)]*\))[+*]/.test(pat)) {
+            throw new Error('Rejected unsafe nested quantifier pattern (ReDoS guard).');
+          }
+          re = new RegExp(pat, 'gi');
+        } else if (PRESETS[preset]) {
+          re = new RegExp(PRESETS[preset].source, 'gi');
+        } else {
+          throw new Error(`Unknown preset '${preset}'. Use emails, urls, numbers, dates, ipv4, or custom.`);
+        }
+        const rawMatches = text.match(re) || [];
+        const unique = Array.from(new Set(rawMatches));
+        output = { preset, totalMatches: rawMatches.length, uniqueCount: unique.length, matches: unique.slice(0, 100) };
+        break;
+      }
+      case 'unit_convert': {
+        const val = Number(args.value);
+        if (!Number.isFinite(val)) throw new Error("Argument 'value' must be a finite number.");
+        const from = String(args.from || '').trim().toLowerCase();
+        const to = String(args.to || '').trim().toLowerCase();
+        const LINEAR = {
+          data: { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 },
+          time: { ms: 0.001, s: 1, m: 60, h: 3600, d: 86400 },
+          distance: { mm: 0.001, cm: 0.01, m: 1, km: 1000, in: 0.0254, ft: 0.3048, mi: 1609.344 },
+          mass: { mg: 0.001, g: 1, kg: 1000, oz: 28.349523125, lb: 453.59237 },
+        };
+        let converted;
+        let family = '';
+        if (['c', 'f', 'k'].includes(from) && ['c', 'f', 'k'].includes(to)) {
+          family = 'temperature';
+          const c = from === 'c' ? val : from === 'f' ? ((val - 32) * 5) / 9 : val - 273.15;
+          converted = to === 'c' ? c : to === 'f' ? (c * 9) / 5 + 32 : c + 273.15;
+        } else {
+          for (const [fam, table] of Object.entries(LINEAR)) {
+            if (from in table && to in table) {
+              family = fam;
+              converted = (val * table[from]) / table[to];
+              break;
+            }
+          }
+        }
+        if (converted === undefined) {
+          throw new Error(`Unsupported unit conversion: '${args.from}' → '${args.to}'.`);
+        }
+        output = { value: val, from, to, family, result: Number(converted.toFixed(6)) };
+        break;
+      }
+      case 'markdown_table': {
+        const raw = String(args.data ?? '').trim();
+        if (!raw) throw new Error("Missing required argument 'data'");
+        const fmt = String(args.format || 'auto').toLowerCase();
+        const maxRows = Math.max(1, Math.min(50, Number(args.maxRows || 25)));
+        let rows = [];
+        let headers = [];
+        const tryJson = fmt === 'json' || (fmt === 'auto' && raw.startsWith('['));
+        if (tryJson) {
+          const arr = JSON.parse(raw);
+          if (!Array.isArray(arr) || arr.length === 0) throw new Error('JSON input must be a non-empty array of objects.');
+          headers = Array.from(new Set(arr.flatMap((o) => (o && typeof o === 'object' ? Object.keys(o) : []))));
+          rows = arr.slice(0, maxRows).map((o) => headers.map((h) => String(o?.[h] ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')));
+        } else {
+          const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+          if (!lines.length) throw new Error('CSV input is empty.');
+          headers = parseCsvLine(lines[0]).map((h) => h.replace(/\|/g, '\\|'));
+          rows = lines.slice(1, maxRows + 1).map((l) => parseCsvLine(l).map((c) => c.replace(/\|/g, '\\|')));
+        }
+        const sep = headers.map(() => '---');
+        const table = [`| ${headers.join(' | ')} |`, `| ${sep.join(' | ')} |`, ...rows.map((r) => `| ${r.join(' | ')} |`)].join('\n');
+        output = { columns: headers.length, rowsRendered: rows.length, markdown: table };
         break;
       }
       default:

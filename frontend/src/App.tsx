@@ -8,6 +8,7 @@ import {
   Menu,
   Moon,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
   Wrench,
@@ -29,6 +30,7 @@ import type {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { TaskStudioPage } from './pages/TaskStudioPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 import { AgentsPage } from './pages/AgentsPage';
 import { ToolsPage } from './pages/ToolsPage';
@@ -37,6 +39,7 @@ import { SettingsPage } from './pages/SettingsPage';
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'tasks', label: 'Task Studio', icon: Sparkles },
   { id: 'workflows', label: 'Workflows', icon: GitBranch },
   { id: 'agents', label: 'Agents', icon: Bot },
   { id: 'tools', label: 'Tools', icon: Wrench },
@@ -309,6 +312,21 @@ function App() {
               onNavigate={navigate}
               onRunDemo={handleRunDemo}
               runningDemo={runningDemo}
+            />
+          )}
+          {activeTab === 'tasks' && (
+            <TaskStudioPage
+              agents={agents}
+              tools={tools}
+              mockMode={overview?.mockMode}
+              onOpenSettings={() => navigate('settings')}
+              onOpenExecution={(id) => navigate('executions', id)}
+              onSaveAsWorkflow={async (payload) => {
+                await api.createWorkflow(payload);
+                await refreshAll();
+                showToast('Saved task as reusable workflow');
+              }}
+              onExecutionComplete={refreshAll}
             />
           )}
           {activeTab === 'workflows' && (

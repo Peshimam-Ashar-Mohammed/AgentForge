@@ -97,11 +97,33 @@ export const WORKFLOW_TEMPLATES = [
 
 export function createSeedState() {
   const ts = nowIso();
+  const generalId = 'agent-general-autonomous';
   const analystId = 'agent-repo-analyst';
   const opsId = 'agent-ops-assistant';
 
   return {
     agents: [
+      {
+        id: generalId,
+        name: 'General Autonomous Agent',
+        description: 'Universal AI agent able to handle ANY custom task: research, coding, writing, math, data analysis, CSV/JSON transforms, diffs, GitHub inspection, and structured planning.',
+        systemPrompt: 'You are AgentForge, a capable general-purpose autonomous AI agent. You can perform ANY task requested by the user — research, engineering, writing, analysis, math, data transformation, planning, debugging, or documentation. First determine if any registered tools can provide grounded evidence or exact calculations; invoke them dynamically and inspect their results before answering. When no tool is needed (e.g., creative writing, architecture design, coding, tutoring, strategy), answer directly with clear, thorough, well-structured Markdown. Never invent tool results or cite files/URLs you did not retrieve.',
+        modelName: 'auto',
+        maxSteps: 8,
+        maxDurationSeconds: 90,
+        maxRetries: 1,
+        tokenBudget: 16000,
+        allowedTools: [
+          'web_research', 'calculator', 'unit_convert', 'datetime', 'http_get', 'url_validate',
+          'text_json', 'text_diff', 'regex_extract', 'csv_inspect', 'json_transform', 'markdown_table',
+          'github_repo', 'github_tree', 'github_file', 'github_readme', 'github_commits', 'github_pull_requests', 'github_diagnostic',
+          'workflow_log',
+        ],
+        active: true,
+        createdBy: 'system',
+        createdAt: ts,
+        updatedAt: ts,
+      },
       {
         id: analystId,
         name: 'Repository Analyst',

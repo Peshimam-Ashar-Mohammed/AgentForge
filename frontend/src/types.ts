@@ -1,4 +1,4 @@
-export type NavSection = 'overview' | 'workflows' | 'agents' | 'tools' | 'executions' | 'settings';
+export type NavSection = 'overview' | 'tasks' | 'workflows' | 'agents' | 'tools' | 'executions' | 'settings';
 
 export type StepType = 'TOOL_CALL' | 'AGENT_TASK' | 'LLM_PROMPT' | 'HUMAN_APPROVAL' | 'REPORT_GENERATOR' | 'CONDITION';
 
