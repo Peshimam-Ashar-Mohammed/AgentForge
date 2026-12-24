@@ -71,6 +71,8 @@ export interface ToolDefinition {
   description: string;
   category: string;
   sensitive: boolean;
+  permission?: string;
+  timeoutMs?: number;
   inputSchema: ToolInputField[];
   safetyNote: string;
 }
@@ -210,12 +212,48 @@ export interface WorkflowVersionSnapshot {
   defaultInput: Record<string, unknown>;
 }
 
+export interface PromptVersionEntry {
+  version: number;
+  content: string;
+  savedAt: string;
+}
+
 export interface SavedPrompt {
   id: string;
   title: string;
   category: string;
   content: string;
+  version?: number;
+  history?: PromptVersionEntry[];
   updatedAt: string;
+}
+
+export interface HealthCheckEntry {
+  status: string;
+  detail: string;
+  provider?: string;
+  model?: string;
+}
+
+export interface HealthPayload {
+  status: string;
+  service: string;
+  version: string;
+  runtime: string;
+  timestamp: string;
+  requestId?: string;
+  toolsRegistered: number;
+  llmMode: string;
+  llmProvider: string;
+  githubAuthenticated: boolean;
+  backendProxied: boolean;
+  checks?: {
+    app: HealthCheckEntry;
+    llm: HealthCheckEntry;
+    github: HealthCheckEntry;
+    backend: HealthCheckEntry;
+    persistence: HealthCheckEntry;
+  };
 }
 
 export interface SettingsData {
@@ -234,6 +272,7 @@ export interface SettingsData {
     ssrfProtection: boolean;
     shellExecutionPermitted: boolean;
     arbitraryCodeExecutionPermitted: boolean;
+    promptInjectionBoundary?: boolean;
     githubTokenConfigured: boolean;
     githubMockFallbackEnabled: boolean;
   };
@@ -242,4 +281,5 @@ export interface SettingsData {
     defaultMaxDurationSeconds: number;
     defaultTokenBudget: number;
   };
+  health?: HealthPayload;
 }

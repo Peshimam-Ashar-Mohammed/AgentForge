@@ -6,9 +6,13 @@ import {
   ChevronRight,
   Clock,
   Code2,
+  Download,
   FileText,
+  GitCompare,
   RotateCcw,
+  Search,
   StopCircle,
+  X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
@@ -26,11 +30,16 @@ export const ExecutionsPage: React.FC<{
   onRefresh: () => Promise<void>;
 }> = ({ executions, selectedExecutionId, onSelectExecution, onRefresh }) => {
   const [filter, setFilter] = useState<string>('');
+  const [search, setSearch] = useState('');
   const [detail, setDetail] = useState<ExecutionDetail | null>(null);
   const [expandedStep, setExpandedStep] = useState<string | null>(null);
   const [stepRawMode, setStepRawMode] = useState<Record<string, boolean>>({});
   const [decisionNote, setDecisionNote] = useState('');
   const [acting, setActing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareId, setCompareId] = useState<string>('');
+  const [compareDetail, setCompareDetail] = useState<ExecutionDetail | null>(null);
 
   const loadDetail = async (id: string) => {
     try {
@@ -62,14 +71,42 @@ export const ExecutionsPage: React.FC<{
   }, [executions, selectedExecutionId, onRefresh]);
 
   const primaryReport = useMemo(() => (detail ? extractPrimaryReport(detail) : null), [detail]);
+  const compareReport = useMemo(() => (compareDetail ? extractPrimaryReport(compareDetail) : null), [compareDetail]);
+
+  const loadCompare = async (id: string) => {
+    setCompareId(id);
+    if (!id) {
+      setCompareDetail(null);
+      return;
+    }
+    try {
+      setCompareDetail(await api.getExecution(id));
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : 'Failed to load execution for comparison');
+    }
+  };
+
+  const exportExecutionJson = () => {
+    if (!detail) return;
+    const blob = new Blob([JSON.stringify(detail, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agentforge-exec-${detail.execution.id.slice(0, 8)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleDecision = async (approvalId: string, approved: boolean) => {
     setActing(true);
+    setActionError(null);
     try {
       await api.decideApproval(approvalId, approved, decisionNote, detail || undefined);
       setDecisionNote('');
       await onRefresh();
       if (selectedExecutionId) await loadDetail(selectedExecutionId);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : 'Approval action failed');
     } finally {
       setActing(false);
     }
@@ -78,11 +115,14 @@ export const ExecutionsPage: React.FC<{
   const handleRerun = async (id: string) => {
     if (acting) return;
     setActing(true);
+    setActionError(null);
     try {
       const fresh = await api.rerunExecution(id);
       await onRefresh();
       onSelectExecution(fresh.id);
       await loadDetail(fresh.id);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : 'Re-run failed');
     } finally {
       setActing(false);
     }
@@ -90,16 +130,25 @@ export const ExecutionsPage: React.FC<{
 
   const handleCancel = async (id: string) => {
     setActing(true);
+    setActionError(null);
     try {
       await api.cancelExecution(id);
       await onRefresh();
       await loadDetail(id);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : 'Cancel request failed');
     } finally {
       setActing(false);
     }
   };
 
-  const filtered = filter ? executions.filter((e) => e.status === filter) : executions;
+  const filtered = executions.filter((e) => {
+    if (filter && e.status !== filter) return false;
+    if (!search.trim()) return true;
+    return `${e.workflowName} ${e.id} ${e.llmProvider || ''} ${e.llmModel || ''}`
+      .toLowerCase()
+      .includes(search.toLowerCase());
+  });
 
   return (
     <div className="space-y-4">
@@ -110,20 +159,38 @@ export const ExecutionsPage: React.FC<{
             Read formatted AI reports, inspect step timelines, tool calls, token usage, retries, and approval gates.
           </p>
         </div>
-        <select
-          className="input-field w-44 text-xs"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        >
-          <option value="">All statuses</option>
-          <option value="COMPLETED">Completed</option>
-          <option value="COMPLETED_MOCK">Mock Run</option>
-          <option value="AWAITING_APPROVAL">Awaiting Approval</option>
-          <option value="RUNNING">Running</option>
-          <option value="FAILED">Failed</option>
-          <option value="CANCELLED">Cancelled</option>
-        </select>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <div className="relative">
+            <Search className="h-3.5 w-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              className="w-full sm:w-52 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 pl-9 pr-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              placeholder="Search executions..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <select
+            className="input-field sm:w-44 text-xs"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          >
+            <option value="">All statuses</option>
+            <option value="COMPLETED">Completed</option>
+            <option value="COMPLETED_MOCK">Mock Run</option>
+            <option value="AWAITING_APPROVAL">Awaiting Approval</option>
+            <option value="RUNNING">Running</option>
+            <option value="FAILED">Failed</option>
+            <option value="CANCELLED">Cancelled</option>
+          </select>
+        </div>
       </div>
+
+      {actionError && (
+        <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button onClick={() => setActionError(null)} className="p-0.5"><X className="h-3.5 w-3.5" /></button>
+        </div>
+      )}
 
       {executions.length === 0 ? (
         <EmptyState
@@ -185,7 +252,28 @@ export const ExecutionsPage: React.FC<{
                         <span>By: {detail.execution.triggeredBy}</span>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={exportExecutionJson}
+                        className="btn-secondary text-xs px-2.5 py-1"
+                        title="Export full execution JSON"
+                      >
+                        <Download className="h-3.5 w-3.5" /> JSON
+                      </button>
+                      {executions.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCompareOpen(true);
+                            const other = executions.find((e) => e.id !== detail.execution.id);
+                            if (other) loadCompare(other.id);
+                          }}
+                          className="btn-secondary text-xs px-2.5 py-1"
+                        >
+                          <GitCompare className="h-3.5 w-3.5" /> Compare
+                        </button>
+                      )}
                       {(detail.execution.status === 'COMPLETED' ||
                         detail.execution.status === 'COMPLETED_MOCK' ||
                         detail.execution.status === 'FAILED' ||
@@ -425,6 +513,78 @@ export const ExecutionsPage: React.FC<{
                 )}
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Execution Output Comparison Modal */}
+      {compareOpen && detail && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="panel w-full max-w-6xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3 border-b border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <GitCompare className="h-4 w-4 text-blue-500" />
+                <h3 className="text-sm font-semibold">Compare AI Outputs</h3>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  className="input-field text-xs sm:w-72"
+                  value={compareId}
+                  onChange={(e) => loadCompare(e.target.value)}
+                >
+                  {executions
+                    .filter((e) => e.id !== detail.execution.id)
+                    .map((e) => (
+                      <option key={e.id} value={e.id}>
+                        {e.workflowName} ({e.status}, {e.totalDurationMs}ms)
+                      </option>
+                    ))}
+                </select>
+                <button onClick={() => setCompareOpen(false)} className="btn-secondary px-2 py-1">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-zinc-200 dark:divide-zinc-800 overflow-y-auto flex-1">
+              <div className="p-4 space-y-2 min-w-0">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-zinc-200 dark:border-zinc-800">
+                  <span className="text-xs font-semibold truncate">A: {detail.execution.workflowName}</span>
+                  <StatusBadge status={detail.execution.status} />
+                </div>
+                <div className="text-[11px] font-mono text-zinc-500">
+                  {detail.execution.llmProvider || '-'} &middot; {detail.execution.llmModel || '-'} &middot; {detail.execution.totalDurationMs} ms &middot; {detail.execution.totalTokens} tok
+                </div>
+                <div className="pt-2">
+                  {primaryReport ? (
+                    <MarkdownRenderer content={primaryReport.markdown} />
+                  ) : (
+                    <p className="text-xs text-zinc-500">No AI report output.</p>
+                  )}
+                </div>
+              </div>
+              <div className="p-4 space-y-2 min-w-0">
+                {compareDetail ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-zinc-200 dark:border-zinc-800">
+                      <span className="text-xs font-semibold truncate">B: {compareDetail.execution.workflowName}</span>
+                      <StatusBadge status={compareDetail.execution.status} />
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-500">
+                      {compareDetail.execution.llmProvider || '-'} &middot; {compareDetail.execution.llmModel || '-'} &middot; {compareDetail.execution.totalDurationMs} ms &middot; {compareDetail.execution.totalTokens} tok
+                    </div>
+                    <div className="pt-2">
+                      {compareReport ? (
+                        <MarkdownRenderer content={compareReport.markdown} />
+                      ) : (
+                        <p className="text-xs text-zinc-500">No AI report output.</p>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-zinc-500">Select an execution to compare.</p>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

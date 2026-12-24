@@ -18,6 +18,7 @@ import type {
   AgentDto,
   AuditLogEntry,
   AuthUser,
+  HealthPayload,
   NavSection,
   OverviewData,
   SettingsData,
@@ -25,6 +26,7 @@ import type {
   WorkflowDto,
   WorkflowExecution,
 } from './types';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
@@ -42,7 +44,7 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: React.FC<{ className?: s
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
-export default function App() {
+function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [activeTab, setActiveTab] = useState<NavSection>('overview');
@@ -57,6 +59,7 @@ export default function App() {
   const [tools, setTools] = useState<ToolDefinition[]>([]);
   const [executions, setExecutions] = useState<WorkflowExecution[]>([]);
   const [settings, setSettings] = useState<SettingsData | null>(null);
+  const [health, setHealth] = useState<HealthPayload | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
   const [loadingData, setLoadingData] = useState(false);
@@ -109,6 +112,7 @@ export default function App() {
       setTools(tls);
       setExecutions(exs);
       setSettings(set);
+      setHealth(set?.health || null);
       setAuditLogs(logs);
     } catch (e) {
       if (e instanceof Error && e.message === 'Unauthorized') {
@@ -163,6 +167,8 @@ export default function App() {
         ? demoWf.defaultInput
         : { repo_url: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter' };
       await handleRunWorkflow(overview.demoWorkflowId, input);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Demo execution failed');
     } finally {
       setRunningDemo(false);
     }
@@ -258,18 +264,38 @@ export default function App() {
         </header>
 
         {mobileMenuOpen && (
-          <div className="md:hidden border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-2 flex flex-wrap gap-1">
-            {NAV_ITEMS.map((item) => (
+          <div className="md:hidden border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-2.5 space-y-2">
+            <div className="flex flex-wrap gap-1">
+              {NAV_ITEMS.map((item) => (
+                <button
+                  key={item.id}
+                  onClick={() => navigate(item.id)}
+                  className={`px-3 py-1.5 rounded text-xs font-medium ${
+                    activeTab === item.id ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100' : 'text-zinc-500'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center justify-between pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
               <button
-                key={item.id}
-                onClick={() => navigate(item.id)}
-                className={`px-3 py-1.5 rounded text-xs font-medium ${
-                  activeTab === item.id ? 'bg-zinc-200 dark:bg-zinc-800' : 'text-zinc-500'
-                }`}
+                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+                className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400"
               >
-                {item.label}
+                {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                {theme === 'dark' ? 'Light theme' : 'Dark theme'}
               </button>
-            ))}
+              <button
+                onClick={() => {
+                  setToken(null);
+                  setUser(null);
+                }}
+                className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400"
+              >
+                <LogOut className="h-3.5 w-3.5" /> Sign out
+              </button>
+            </div>
           </div>
         )}
 
@@ -277,6 +303,8 @@ export default function App() {
           {activeTab === 'overview' && (
             <OverviewPage
               data={overview}
+              executions={executions}
+              health={health}
               loading={loadingData}
               onNavigate={navigate}
               onRunDemo={handleRunDemo}
@@ -356,10 +384,22 @@ export default function App() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-lg px-3.5 py-2 text-xs font-medium text-zinc-900 dark:text-zinc-100">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-lg px-3.5 py-2 text-xs font-medium text-zinc-900 dark:text-zinc-100"
+        >
           {toast}
         </div>
       )}
     </div>
+  );
+}
+
+export default function AppWithBoundary() {
+  return (
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   );
 }

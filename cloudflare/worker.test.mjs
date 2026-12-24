@@ -11,7 +11,7 @@ import worker, {
   validateWorkflowDefinition,
 } from './worker.js';
 import { clearGitHubCache, parseGitHubRef } from './src/github.js';
-import { redactSecrets } from './src/security.js';
+import { checkRateLimit, MAX_REQUEST_BODY_BYTES, redactSecrets } from './src/security.js';
 
 function makeState() {
   return {
@@ -126,7 +126,7 @@ describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
     assert.ok(hRes.headers.get('X-Request-Id'));
     const hBody = await hRes.json();
     assert.equal(hBody.status, 'ok');
-    assert.equal(hBody.version, '2.0.0');
+    assert.equal(hBody.version, '2.1.0');
     assert.equal(hBody.toolsRegistered, 16);
 
     const tRes = await worker.fetch(new Request('https://agentforge.test/api/v1/templates'), {});
@@ -272,5 +272,55 @@ describe('AgentForge 2.0 Cloudflare Worker Suite', () => {
     );
     assert.equal(mockExec.status, 'COMPLETED_MOCK');
     assert.equal(mockExec.mockExecution, true);
+  });
+
+  it('returns subsystem health checks and hardened security headers', async () => {
+    const res = await worker.fetch(new Request('https://agentforge.test/health'), {});
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get('X-Request-Id'));
+    assert.match(res.headers.get('Content-Security-Policy') || '', /default-src 'none'/);
+    assert.match(res.headers.get('Strict-Transport-Security') || '', /max-age=/);
+    assert.match(res.headers.get('Permissions-Policy') || '', /camera=\(\)/);
+    const body = await res.json();
+    assert.equal(body.version, '2.1.0');
+    assert.equal(body.checks.app.status, 'ok');
+    assert.equal(body.checks.llm.status, 'mock');
+    assert.equal(body.checks.github.status, 'public_only');
+    assert.equal(body.checks.backend.status, 'not_configured');
+    assert.equal(body.checks.persistence.status, 'ephemeral_edge');
+  });
+
+  it('rejects oversized payloads (413), malformed JSON (400), and enforces rate limits', async () => {
+    const bigBody = JSON.stringify({ name: 'Huge', data: 'x'.repeat(MAX_REQUEST_BODY_BYTES + 100) });
+    const res413 = await worker.fetch(
+      new Request('https://agentforge.test/api/v1/workflows/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: bigBody,
+      }),
+      {}
+    );
+    assert.equal(res413.status, 413);
+
+    const res400 = await worker.fetch(
+      new Request('https://agentforge.test/api/v1/workflows/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{bad json',
+      }),
+      {}
+    );
+    assert.equal(res400.status, 400);
+
+    const optRes = await worker.fetch(
+      new Request('https://agentforge.test/api/v1/workflows', { method: 'OPTIONS' }),
+      {}
+    );
+    assert.equal(optRes.status, 204);
+
+    const rlKey = `test-ip-${Date.now()}`;
+    assert.equal(checkRateLimit(rlKey, 2, 60_000).allowed, true);
+    assert.equal(checkRateLimit(rlKey, 2, 60_000).allowed, true);
+    assert.equal(checkRateLimit(rlKey, 2, 60_000).allowed, false);
   });
 });

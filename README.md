@@ -1,4 +1,4 @@
-# AgentForge v2.0
+# AgentForge v2.1
 
 Production-minded AI workflow orchestration platform built with **Java 21, Spring Boot 3.4, PostgreSQL, Flyway, React, TypeScript, Vite, and a modular Cloudflare Workers edge runtime**.
 
@@ -102,7 +102,7 @@ API keys are never returned by backend endpoints or written to logs.
 ## Running Tests
 
 ```bash
-# Cloudflare Worker runtime + security + GitHub + validation tests (10 tests)
+# Cloudflare Worker runtime + security + GitHub + validation tests (12 tests)
 node --test cloudflare/worker.test.mjs
 
 # Backend unit + Spring Boot integration tests (19 tests)
@@ -122,7 +122,7 @@ cd frontend && npm test && npm run build
 AgentForge includes [wrangler.jsonc](wrangler.jsonc), [cloudflare/worker.js](cloudflare/worker.js), and modular runtime handlers under `cloudflare/src/` configured strictly for the **Cloudflare Workers Free Tier** (no paid Containers, KV, D1, or R2 add-ons), with Workers Observability enabled (`"observability": { "enabled": true }`).
 
 - **Live Deployment**: `https://agentforge.2300030935.workers.dev/`
-- **Health Endpoint**: `GET /health` and `GET /api/v1/health` (returns `version: "2.0.0"`, `toolsRegistered: 16`, `X-Request-Id`)
+- **Health Endpoint**: `GET /health` and `GET /api/v1/health` (returns `version: "2.1.0"`, `toolsRegistered: 16`, subsystem readiness `checks`, `X-Request-Id`)
 - **Static assets (`frontend/dist`)** are served free via Workers Static Assets (`run_worker_first: ["/api/*", "/health"]`).
 - **Edge API (`cloudflare/worker.js`)**:
   - Proxies transparently to `BACKEND_ORIGIN` when set (Spring Boot + PostgreSQL).

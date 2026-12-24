@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, KeyRound, Lock, Moon, Shield, Sun, Trash2, Zap } from 'lucide-react';
+import { Activity, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Moon, Shield, Sun, Trash2, Zap } from 'lucide-react';
 import { api } from '../api';
 import {
   clearByokConfig,
@@ -24,6 +24,8 @@ export const SettingsPage: React.FC<{
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [ghTesting, setGhTesting] = useState(false);
+  const [ghResult, setGhResult] = useState<{ ok: boolean; summary: string } | null>(null);
 
   if (!settings) return null;
 
@@ -71,6 +73,30 @@ export const SettingsPage: React.FC<{
       setTestResult({ ok: false, message: err instanceof Error ? err.message : 'Connection test failed.' });
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleGitHubDiag = async () => {
+    setGhTesting(true);
+    setGhResult(null);
+    try {
+      const res = await api.executeTool('github_diagnostic', {
+        repoUrl: 'https://github.com/Peshimam-Ashar-Mohammed/Filza-Interpreter',
+        sampleFile: 'Interpreter.java',
+      });
+      if (res.success && res.output?.healthy) {
+        const checks = (res.output.checks || {}) as Record<string, { defaultBranch?: string; totalEntries?: number; path?: string; source?: string }>;
+        setGhResult({
+          ok: true,
+          summary: `Healthy (${res.durationMs} ms) — branch: ${checks.metadata?.defaultBranch || 'main'}, tree: ${checks.tree?.totalEntries ?? 0} entries, sample: ${checks.sampleFile?.path || ''} via ${checks.sampleFile?.source || 'cdn'}`,
+        });
+      } else {
+        setGhResult({ ok: false, summary: res.error || 'GitHub diagnostic failed.' });
+      }
+    } catch (err) {
+      setGhResult({ ok: false, summary: err instanceof Error ? err.message : 'Diagnostic failed.' });
+    } finally {
+      setGhTesting(false);
     }
   };
 
@@ -282,6 +308,10 @@ export const SettingsPage: React.FC<{
             <dd className="font-mono">{settings.security.githubTokenConfigured ? 'Configured (hidden)' : 'Unauthenticated'}</dd>
             <dt className="text-zinc-500">Mock GitHub fallback</dt>
             <dd className="font-mono">{settings.security.githubMockFallbackEnabled ? 'Enabled' : 'Disabled'}</dd>
+            <dt className="text-zinc-500">Prompt-injection boundary</dt>
+            <dd className="font-mono text-emerald-600 dark:text-emerald-400">
+              {settings.security.promptInjectionBoundary === false ? 'Disabled' : 'Enabled'}
+            </dd>
           </dl>
           <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800">
             <div className="text-[11px] text-zinc-500 mb-1.5">Allowed HTTP GET Domains</div>
@@ -295,6 +325,66 @@ export const SettingsPage: React.FC<{
           </div>
         </div>
       </div>
+
+      {/* System Health & Readiness Matrix */}
+      {settings.health?.checks && (
+        <div className="panel p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+              <Activity className="h-3.5 w-3.5 text-emerald-500" /> System Health &amp; Diagnostics (v{settings.health.version})
+            </h3>
+            <button
+              type="button"
+              onClick={handleGitHubDiag}
+              disabled={ghTesting}
+              className="btn-secondary text-xs px-2.5 py-1"
+            >
+              <Zap className="h-3 w-3" /> {ghTesting ? 'Checking GitHub...' : 'Run Live GitHub Diagnostic'}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5">
+            {Object.entries(settings.health.checks).map(([key, entry]) => {
+              const healthy = entry.status === 'ok' || entry.status === 'ready' || entry.status === 'authenticated' || entry.status === 'configured' || entry.status === 'external_postgres';
+              const bad = entry.status === 'misconfigured';
+              return (
+                <div
+                  key={key}
+                  className={`rounded border p-2.5 space-y-1 ${
+                    bad
+                      ? 'border-red-400/50 bg-red-500/10'
+                      : healthy
+                        ? 'border-emerald-500/30 bg-emerald-500/5'
+                        : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-mono uppercase text-zinc-500">{key}</span>
+                    <span
+                      className={`text-[10px] font-mono font-semibold ${
+                        bad ? 'text-red-600 dark:text-red-400' : healthy ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {entry.status}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-snug">{entry.detail}</p>
+                </div>
+              );
+            })}
+          </div>
+          {ghResult && (
+            <div
+              className={`rounded border px-3 py-2 text-xs font-mono ${
+                ghResult.ok
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-red-400/50 bg-red-500/10 text-red-700 dark:text-red-300'
+              }`}
+            >
+              {ghResult.summary}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="panel overflow-hidden">
         <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800">

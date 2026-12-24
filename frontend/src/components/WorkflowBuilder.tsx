@@ -3,9 +3,12 @@ import {
   ArrowDown,
   ArrowUp,
   Bot,
+  CheckCircle2,
   ChevronRight,
+  Download,
   FileText,
   GitFork,
+  GripVertical,
   History,
   Play,
   Plus,
@@ -16,6 +19,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { api } from '../api';
 import { getWorkflowVersions } from '../edgeStore';
 import type { AgentDto, StepType, ToolDefinition, WorkflowDto, WorkflowStepDef, WorkflowVersionSnapshot } from '../types';
 
@@ -72,6 +76,10 @@ export const WorkflowBuilder: React.FC<{
   const [versions, setVersions] = useState<WorkflowVersionSnapshot[]>(() =>
     workflow?.id ? getWorkflowVersions(workflow.id) : []
   );
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState<{ valid: boolean; errors: string[] } | null>(null);
+  const [copiedVar, setCopiedVar] = useState<string | null>(null);
 
   useEffect(() => {
     if (!dirty) return;
@@ -132,29 +140,39 @@ export const WorkflowBuilder: React.FC<{
     };
     const next = [...steps, newStep];
     setSteps(next);
+    setDirty(true);
+    setValidationResult(null);
     selectStep(next.length - 1, next);
   };
 
-  const moveStep = (idx: number, dir: -1 | 1) => {
-    const target = idx + dir;
-    if (target < 0 || target >= steps.length) return;
+  const reorderStep = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || toIdx < 0 || toIdx >= steps.length) return;
     let base = steps;
     try {
       const parsed = JSON.parse(configDraft || '{}');
       base = steps.map((s, i) => (i === selectedIdx ? { ...s, config: parsed } : s));
     } catch {
-      // keep existing step config if draft JSON is temporarily incomplete
+      // keep existing config draft if temporarily incomplete
     }
     const next = [...base];
-    [next[idx], next[target]] = [next[target], next[idx]];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
     setSteps(next);
-    selectStep(target, next);
+    setDirty(true);
+    setValidationResult(null);
+    selectStep(toIdx, next);
+  };
+
+  const moveStep = (idx: number, dir: -1 | 1) => {
+    reorderStep(idx, idx + dir);
   };
 
   const removeStep = (idx: number) => {
     if (steps.length <= 1) return;
     const next = steps.filter((_, i) => i !== idx);
     setSteps(next);
+    setDirty(true);
+    setValidationResult(null);
     selectStep(Math.max(0, Math.min(idx, next.length - 1)), next);
   };
 
@@ -196,6 +214,33 @@ export const WorkflowBuilder: React.FC<{
     }
   };
 
+  const handleValidate = async () => {
+    setError(null);
+    const payload = buildPayload();
+    if (!payload) return;
+    setValidating(true);
+    try {
+      const res = await api.validateWorkflow(payload);
+      setValidationResult(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Validation failed');
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  const handleExport = () => {
+    const payload = buildPayload();
+    if (!payload) return;
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'workflow'}.agentforge.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleSaveAndRun = async () => {
     setError(null);
     const payload = buildPayload();
@@ -204,6 +249,7 @@ export const WorkflowBuilder: React.FC<{
     try {
       const saved = await onSave(payload, savedId);
       setSavedId(saved.id);
+      setDirty(false);
       await onRun(saved.id, (payload.defaultInput || {}) as Record<string, unknown>, saved);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Run failed');
@@ -222,6 +268,7 @@ export const WorkflowBuilder: React.FC<{
     try {
       const saved = await onSave(payload, savedId);
       setSavedId(saved.id);
+      setDirty(false);
       await onRun(saved.id, (payload.defaultInput || {}) as Record<string, unknown>, saved, step.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Single-step run failed');
@@ -251,7 +298,13 @@ export const WorkflowBuilder: React.FC<{
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={handleValidate} disabled={validating} className="btn-secondary text-xs">
+            <CheckCircle2 className="h-3.5 w-3.5" /> {validating ? 'Checking...' : 'Validate'}
+          </button>
+          <button type="button" onClick={handleExport} className="btn-secondary text-xs" title="Export workflow JSON">
+            <Download className="h-3.5 w-3.5" /> Export
+          </button>
           {savedId && (
             <button
               type="button"
@@ -264,16 +317,34 @@ export const WorkflowBuilder: React.FC<{
               <History className="h-3.5 w-3.5" /> History ({versions.length})
             </button>
           )}
-          <button onClick={handleSave} disabled={saving || running} className="btn-secondary">
+          <button onClick={handleSave} disabled={saving || running} className="btn-secondary text-xs">
             <Save className="h-3.5 w-3.5" />
             {saving ? 'Saving...' : 'Save'}
           </button>
-          <button onClick={handleSaveAndRun} disabled={saving || running} className="btn-primary">
+          <button onClick={handleSaveAndRun} disabled={saving || running} className="btn-primary text-xs">
             <Play className="h-3.5 w-3.5" />
             {running ? 'Executing...' : 'Save & Run'}
           </button>
         </div>
       </div>
+
+      {validationResult && (
+        <div
+          className={`rounded border px-3 py-2 text-xs ${
+            validationResult.valid
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+          }`}
+        >
+          {validationResult.valid ? (
+            'Workflow definition is valid — no cycles, unknown tools, or invalid branch targets detected.'
+          ) : (
+            <ul className="list-disc pl-4 space-y-0.5">
+              {validationResult.errors.map((err, i) => <li key={i}>{err}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
 
       {error && (
         <div className="rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-700 dark:text-red-300">
@@ -405,6 +476,14 @@ export const WorkflowBuilder: React.FC<{
                   <React.Fragment key={`${step.id}-${idx}`}>
                     <div className="h-5 w-px bg-zinc-300 dark:bg-zinc-700" />
                     <div
+                      draggable
+                      onDragStart={() => setDragIdx(idx)}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={() => {
+                        if (dragIdx !== null) reorderStep(dragIdx, idx);
+                        setDragIdx(null);
+                      }}
+                      onDragEnd={() => setDragIdx(null)}
                       onClick={() => {
                         try {
                           const parsed = JSON.parse(configDraft || '{}');
@@ -416,13 +495,16 @@ export const WorkflowBuilder: React.FC<{
                         }
                       }}
                       className={`w-full rounded-md border p-3 cursor-pointer transition-colors ${
+                        dragIdx === idx ? 'opacity-50' : ''
+                      } ${
                         isSelected
                           ? 'border-blue-500 bg-blue-50/40 dark:bg-blue-950/20'
                           : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-zinc-400 dark:hover:border-zinc-700'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <GripVertical className="h-4 w-4 text-zinc-400 mt-1.5 shrink-0 cursor-grab" />
                           <div className={`h-7 w-7 rounded border flex items-center justify-center shrink-0 ${meta.color}`}>
                             <meta.icon className="h-3.5 w-3.5" />
                           </div>
@@ -436,8 +518,12 @@ export const WorkflowBuilder: React.FC<{
                             <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] font-mono text-zinc-500">
                               <span>{step.id}</span>
                               {step.toolName && <span className="text-blue-600 dark:text-blue-400">{step.toolName}</span>}
-                              {step.type === 'CONDITION' && step.condition && (
-                                <span className="text-cyan-600 dark:text-cyan-400 truncate max-w-[200px]">{step.condition}</span>
+                              {step.type === 'CONDITION' && (
+                                <span className="text-cyan-600 dark:text-cyan-400 truncate max-w-[200px]">
+                                  {step.condition}
+                                  {step.nextStepOnTrue ? ` · T→${step.nextStepOnTrue}` : ''}
+                                  {step.nextStepOnFalse ? ` · F→${step.nextStepOnFalse}` : ''}
+                                </span>
                               )}
                               {step.requireApproval && <span className="text-amber-600 dark:text-amber-400">approval</span>}
                             </div>
@@ -625,6 +711,46 @@ export const WorkflowBuilder: React.FC<{
                 </div>
               )}
 
+              {/* Clickable Interpolation Variable Chips */}
+              {(() => {
+                let inputKeys: string[] = [];
+                try {
+                  const obj = JSON.parse(defaultInputText || '{}');
+                  if (obj && typeof obj === 'object') inputKeys = Object.keys(obj);
+                } catch { /* ignore */ }
+                const priorStepIds = steps.slice(0, selectedIdx).map((s) => s.id);
+                const tokens = [
+                  ...inputKeys.map((k) => `{{input.${k}}}`),
+                  ...priorStepIds.slice(-4).map((sid) => `{{steps.${sid}.output}}`),
+                ];
+                if (!tokens.length) return null;
+                return (
+                  <div className="rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-2">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">
+                      Available Variables (click to copy)
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {tokens.map((tok) => (
+                        <button
+                          key={tok}
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(tok);
+                              setCopiedVar(tok);
+                              setTimeout(() => setCopiedVar(null), 1200);
+                            } catch { /* ignore */ }
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-[10px] text-zinc-700 dark:text-zinc-300 hover:border-blue-500"
+                        >
+                          {copiedVar === tok ? 'Copied!' : tok}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {(selected.type === 'AGENT_TASK' || selected.type === 'LLM_PROMPT' || selected.type === 'REPORT_GENERATOR') && (
                 <div>
                   <label className="label">Objective / Prompt Template</label>
@@ -642,7 +768,7 @@ export const WorkflowBuilder: React.FC<{
                   <textarea
                     className="input-field font-mono text-xs min-h-[130px]"
                     value={configDraft}
-                    onChange={(e) => setConfigDraft(e.target.value)}
+                    onChange={(e) => { setConfigDraft(e.target.value); setDirty(true); }}
                   />
                   <p className="text-[11px] text-zinc-500 mt-1">
                     Supports <code className="font-mono">{'{{input.field}}'}</code> and <code className="font-mono">{'{{steps.stepId.output.field}}'}</code>

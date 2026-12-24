@@ -110,11 +110,37 @@ export function logStructured(level, event, fields = {}) {
   else console.log(line);
 }
 
+export const MAX_REQUEST_BODY_BYTES = 262_144; // 256 KiB
+
+const _rateBuckets = new Map();
+export function checkRateLimit(key, limit = 30, windowMs = 60_000) {
+  const now = Date.now();
+  const bucket = _rateBuckets.get(key) || [];
+  const active = bucket.filter((ts) => now - ts < windowMs);
+  if (active.length >= limit) {
+    _rateBuckets.set(key, active);
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - active[0])) / 1000));
+    return { allowed: false, remaining: 0, retryAfterSec };
+  }
+  active.push(now);
+  _rateBuckets.set(key, active);
+  // Prevent unbounded map growth across long-lived isolates
+  if (_rateBuckets.size > 500) {
+    for (const [k, vals] of _rateBuckets.entries()) {
+      if (!vals.length || now - vals[vals.length - 1] >= windowMs) _rateBuckets.delete(k);
+    }
+  }
+  return { allowed: true, remaining: Math.max(0, limit - active.length), retryAfterSec: 0 };
+}
+
 export function securityHeaders(requestId) {
   return {
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
     ...(requestId ? { 'X-Request-Id': requestId } : {}),
   };
 }

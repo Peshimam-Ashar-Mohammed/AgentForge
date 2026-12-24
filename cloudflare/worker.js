@@ -3,7 +3,7 @@
 // and /api/* through modular security, GitHub, tools, LLM, and workflow engine modules.
 import { continueLoop, evalCondition, interpolate, interpolateObj, runWorkflow, validateWorkflowDefinition } from './src/engine.js';
 import { callOpenAiCompatible, resolveLlmConfig, withByokEnv } from './src/llm.js';
-import { logStructured, redactSecrets, SAFE_DOMAINS, securityHeaders } from './src/security.js';
+import { checkRateLimit, logStructured, MAX_REQUEST_BODY_BYTES, redactSecrets, SAFE_DOMAINS, securityHeaders } from './src/security.js';
 import { createSeedState, WORKFLOW_TEMPLATES } from './src/seeds.js';
 import { evalMath, execTool, TOOLS } from './src/tools.js';
 
@@ -24,15 +24,88 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function jsonResp(data, status = 200, requestId = '') {
+function jsonResp(data, status = 200, requestId = '', extraHeaders = {}) {
   return new Response(redactSecrets(JSON.stringify(data)), {
     status,
     headers: {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
       ...securityHeaders(requestId),
+      ...extraHeaders,
     },
   });
+}
+
+async function readJsonBody(request, maxBytes = MAX_REQUEST_BODY_BYTES) {
+  const lenHeader = Number(request.headers.get('content-length') || 0);
+  if (lenHeader > maxBytes) {
+    const err = new Error(`Request payload exceeds limit (${maxBytes} bytes).`);
+    err.status = 413;
+    throw err;
+  }
+  const text = await request.text();
+  if (!text) return {};
+  if (text.length > maxBytes) {
+    const err = new Error(`Request payload exceeds limit (${maxBytes} bytes).`);
+    err.status = 413;
+    throw err;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    const err = new Error('Malformed JSON request body.');
+    err.status = 400;
+    throw err;
+  }
+}
+
+function buildHealthPayload(env, requestId) {
+  const llmCfg = resolveLlmConfig(env);
+  const ghAuth = Boolean(env.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim());
+  const proxied = Boolean(env.BACKEND_ORIGIN && String(env.BACKEND_ORIGIN).trim());
+  const llmStatus = llmCfg.mode === 'error' ? 'misconfigured' : llmCfg.isMock ? 'mock' : 'ready';
+  return {
+    status: llmCfg.mode === 'error' ? 'degraded' : 'ok',
+    service: 'agentforge',
+    version: '2.1.0',
+    runtime: proxied ? 'cloudflare-proxy-to-backend' : 'cloudflare-workers-free',
+    timestamp: nowIso(),
+    requestId,
+    toolsRegistered: TOOLS.length,
+    llmMode: llmCfg.mode,
+    llmProvider: llmCfg.providerName,
+    githubAuthenticated: ghAuth,
+    backendProxied: proxied,
+    checks: {
+      app: { status: 'ok', detail: 'Worker isolate responding' },
+      llm: {
+        status: llmStatus,
+        provider: llmCfg.providerName,
+        model: llmCfg.model,
+        detail: llmStatus === 'ready'
+          ? 'API key configured (hidden)'
+          : llmStatus === 'misconfigured'
+            ? llmCfg.error || 'Provider misconfigured'
+            : 'No server LLM_API_KEY configured (mock mode or browser BYOK)',
+      },
+      github: {
+        status: ghAuth ? 'authenticated' : 'public_only',
+        detail: ghAuth
+          ? 'GITHUB_TOKEN configured (5,000 req/hr REST limit)'
+          : 'Unauthenticated public access (raw CDN first; 60 req/hr REST limit)',
+      },
+      backend: {
+        status: proxied ? 'configured' : 'not_configured',
+        detail: proxied ? 'Proxying /api/* to BACKEND_ORIGIN' : 'Running standalone on Cloudflare Workers Free Tier',
+      },
+      persistence: {
+        status: proxied ? 'external_postgres' : 'ephemeral_edge',
+        detail: proxied
+          ? 'Spring Boot + PostgreSQL persistence via BACKEND_ORIGIN'
+          : 'Per-isolate memory + browser localStorage (no D1/KV/Postgres attached)',
+      },
+    },
+  };
 }
 
 function buildDetail(state, exec) {
@@ -59,22 +132,23 @@ export default {
       return fetch(new Request(target, request));
     }
 
-    // Secret-free health endpoint (works on /health and /api/v1/health)
+    // Strict same-origin preflight response
+    if (request.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Request-Id, X-AgentForge-LLM-Api-Key, X-AgentForge-LLM-Base-Url, X-AgentForge-LLM-Model, X-AgentForge-LLM-Provider, X-AgentForge-GitHub-Token',
+          'Access-Control-Max-Age': '600',
+          ...securityHeaders(requestId),
+        },
+      });
+    }
+
+    // Secret-free health & subsystem readiness endpoint (works on /health and /api/v1/health)
     if (url.pathname === '/health' || url.pathname === '/api/v1/health') {
-      const llmCfg = resolveLlmConfig(env);
-      return jsonResp({
-        status: 'ok',
-        service: 'agentforge',
-        version: '2.0.0',
-        runtime: 'cloudflare-workers-free',
-        timestamp: nowIso(),
-        requestId,
-        toolsRegistered: TOOLS.length,
-        llmMode: llmCfg.mode,
-        llmProvider: llmCfg.providerName,
-        githubAuthenticated: Boolean(env.GITHUB_TOKEN && String(env.GITHUB_TOKEN).trim()),
-        backendProxied: Boolean(env.BACKEND_ORIGIN),
-      }, 200, requestId);
+      const payload = buildHealthPayload(env, requestId);
+      return jsonResp(payload, 200, requestId);
     }
 
     if (!url.pathname.startsWith('/api/v1/')) {
@@ -95,9 +169,24 @@ export default {
     const llmCfg = resolveLlmConfig(effectiveEnv);
 
     try {
+      // Lightweight per-IP rate guard on expensive execution endpoints
+      if (method === 'POST' && (path.endsWith('/run') || path.endsWith('/execute') || path === '/settings/test-llm')) {
+        const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'local';
+        const rl = checkRateLimit(`${clientIp}:${path.includes('/tools/') ? 'tool' : path === '/settings/test-llm' ? 'test' : 'run'}`, 30, 60_000);
+        if (!rl.allowed) {
+          logStructured('warn', 'rate_limited', { requestId, path, retryAfterSec: rl.retryAfterSec });
+          return jsonResp(
+            { message: `Rate limit exceeded. Try again in ${rl.retryAfterSec}s.`, requestId },
+            429,
+            requestId,
+            { 'Retry-After': String(rl.retryAfterSec) }
+          );
+        }
+      }
+
       // Auth (stateless demo session on edge; use BACKEND_ORIGIN for multi-user JWT + PostgreSQL)
       if (path === '/auth/login' && method === 'POST') {
-        const body = await request.json().catch(() => ({}));
+        const body = await readJsonBody(request);
         const email = String(body.email || '').trim().toLowerCase();
         if (!email || !email.includes('@')) {
           return jsonResp({ message: 'Valid email address is required.' }, 400, requestId);
@@ -107,7 +196,7 @@ export default {
         return jsonResp({ token: 'edge-session-token', user }, 200, requestId);
       }
       if (path === '/auth/register' && method === 'POST') {
-        const body = await request.json().catch(() => ({}));
+        const body = await readJsonBody(request);
         if (!body.email || !body.password || String(body.password).length < 8) {
           return jsonResp({ message: 'Valid email and password (min 8 chars) required.' }, 400, requestId);
         }
@@ -152,14 +241,14 @@ export default {
 
       // Workflow validation
       if (path === '/workflows/validate' && method === 'POST') {
-        const body = await request.json().catch(() => ({}));
+        const body = await readJsonBody(request);
         return jsonResp(validateWorkflowDefinition(body), 200, requestId);
       }
 
       // Workflows CRUD & execution
       if (path === '/workflows' && method === 'GET') return jsonResp(state.workflows, 200, requestId);
       if (path === '/workflows' && method === 'POST') {
-        const body = await request.json();
+        const body = await readJsonBody(request);
         const check = validateWorkflowDefinition(body);
         if (!check.valid) return jsonResp({ message: check.errors.join(' '), errors: check.errors }, 400, requestId);
         const wf = { ...body, id: body.id || uid(), version: 1, demo: false, createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
@@ -175,7 +264,7 @@ export default {
         let wf = state.workflows.find((w) => w.id === id);
         if (!sub && method === 'GET') return wf ? jsonResp(wf, 200, requestId) : jsonResp({ message: 'Workflow not found' }, 404, requestId);
         if (!sub && method === 'PUT') {
-          const body = await request.json();
+          const body = await readJsonBody(request);
           const check = validateWorkflowDefinition(body);
           if (!check.valid) return jsonResp({ message: check.errors.join(' '), errors: check.errors }, 400, requestId);
           if (wf) Object.assign(wf, body, { id, version: wf.version + 1, updatedAt: nowIso() });
@@ -191,7 +280,7 @@ export default {
           return jsonResp({ deleted: true, id }, 200, requestId);
         }
         if (sub === '/duplicate' && method === 'POST') {
-          const body = await request.json().catch(() => ({}));
+          const body = await readJsonBody(request);
           const source = wf || body.workflow;
           if (!source) return jsonResp({ message: 'Workflow not found' }, 404, requestId);
           const copy = { ...JSON.parse(JSON.stringify(source)), id: uid(), name: `${source.name} (Copy)`, demo: false, status: 'DRAFT', version: 1, createdAt: nowIso(), updatedAt: nowIso() };
@@ -199,7 +288,7 @@ export default {
           return jsonResp(copy, 200, requestId);
         }
         if (sub === '/run' && method === 'POST') {
-          const body = await request.json().catch(() => ({}));
+          const body = await readJsonBody(request);
           let runTarget = wf;
           if (!runTarget && body.workflow && Array.isArray(body.workflow.steps)) {
             runTarget = { ...body.workflow, id };
@@ -238,7 +327,7 @@ export default {
       // Agents CRUD
       if (path === '/agents' && method === 'GET') return jsonResp(state.agents, 200, requestId);
       if (path === '/agents' && method === 'POST') {
-        const body = await request.json();
+        const body = await readJsonBody(request);
         const ag = { ...body, id: body.id || uid(), createdBy: 'admin@agentforge.local', createdAt: nowIso(), updatedAt: nowIso() };
         state.agents = state.agents.filter((a) => a.id !== ag.id);
         state.agents.unshift(ag);
@@ -249,7 +338,7 @@ export default {
         const id = agMatch[1];
         let ag = state.agents.find((a) => a.id === id);
         if (method === 'PUT') {
-          const body = await request.json();
+          const body = await readJsonBody(request);
           if (ag) Object.assign(ag, body, { id, updatedAt: nowIso() });
           else {
             ag = { ...body, id, createdBy: body.createdBy || 'admin@agentforge.local', createdAt: body.createdAt || nowIso(), updatedAt: nowIso() };
@@ -273,7 +362,7 @@ export default {
           return t ? jsonResp(t, 200, requestId) : jsonResp({ message: 'Unknown tool' }, 404, requestId);
         }
         if (sub === '/execute' && method === 'POST') {
-          const args = await request.json().catch(() => ({}));
+          const args = await readJsonBody(request);
           const res = await execTool(name, args, effectiveEnv);
           logStructured(res.success ? 'info' : 'warn', 'tool_executed', { requestId, toolName: name, success: res.success, durationMs: res.durationMs });
           return jsonResp(res, 200, requestId);
@@ -298,7 +387,7 @@ export default {
           return jsonResp(exec, 200, requestId);
         }
         if (sub === '/rerun' && method === 'POST') {
-          const body = await request.json().catch(() => ({}));
+          const body = await readJsonBody(request);
           const wf = state.workflows.find((w) => w.id === (exec?.workflowId || body.workflow?.id)) || body.workflow;
           if (!wf || !Array.isArray(wf.steps)) return jsonResp({ message: 'Original workflow missing' }, 404, requestId);
           if (Array.isArray(body.agents)) {
@@ -318,7 +407,7 @@ export default {
       if (path === '/approvals' && method === 'GET') return jsonResp(state.approvals, 200, requestId);
       const apMatch = path.match(/^\/approvals\/([^/]+)\/decide$/);
       if (apMatch && method === 'POST') {
-        const body = await request.json().catch(() => ({}));
+        const body = await readJsonBody(request);
         let a = state.approvals.find((x) => x.id === apMatch[1]);
         let exec = a ? state.executions.find((e) => e.id === a.executionId) : null;
         if (!a && body.detail?.execution && body.detail?.approvals) {
@@ -402,6 +491,7 @@ export default {
             githubMockFallbackEnabled: false,
           },
           executionDefaults: { defaultMaxSteps: 8, defaultMaxDurationSeconds: 90, defaultTokenBudget: 14000 },
+          health: buildHealthPayload(effectiveEnv, requestId),
         }, 200, requestId);
       }
 
@@ -411,8 +501,9 @@ export default {
 
       return jsonResp({ message: `Not found: ${path}`, requestId }, 404, requestId);
     } catch (e) {
-      logStructured('error', 'unhandled_api_error', { requestId, method, path, durationMs: Date.now() - startedMs, error: e.message });
-      return jsonResp({ message: redactSecrets(String(e.message || e)), requestId }, 500, requestId);
+      const status = Number(e?.status) >= 400 && Number(e?.status) < 600 ? Number(e.status) : 500;
+      logStructured(status >= 500 ? 'error' : 'warn', 'api_error', { requestId, method, path, status, durationMs: Date.now() - startedMs, error: e.message });
+      return jsonResp({ message: redactSecrets(String(e.message || e)), requestId }, status, requestId);
     }
   },
 };

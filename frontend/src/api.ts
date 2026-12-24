@@ -18,6 +18,7 @@ import type {
   AuditLogEntry,
   AuthUser,
   ExecutionDetail,
+  HealthPayload,
   OverviewData,
   SettingsData,
   ToolDefinition,
@@ -86,7 +87,7 @@ export const api = {
   me: () => request<AuthUser>('/auth/me'),
 
   overview: () => request<OverviewData>('/overview'),
-  health: () => request<{ status: string; version: string; toolsRegistered: number; llmMode: string }>('/health'),
+  health: () => request<HealthPayload>('/health'),
   listTemplates: () => request<WorkflowTemplate[]>('/templates').catch(() => [] as WorkflowTemplate[]),
   validateWorkflow: (payload: Partial<WorkflowDto>) =>
     request<{ valid: boolean; errors: string[] }>('/workflows/validate', {
